@@ -229,7 +229,7 @@ Console'da: `runAllTests().allPassed` → `true` olmalı (98 test).
 - **safeRender()** kullan; **i18n tuzağı**: ikon+metin butonlarda metin AYRI `<span data-i18n>` içinde.
 - **Kullanıcı tercihi**: emoji yerine **Lucide-style SVG ikon**; **basit/mevcut pattern'leri** tercih eder.
 - **XSS**: SVG/innerHTML'e kullanıcı verisi basarken **`fhEscapeHtml()`** kullan.
-- **git push sandbox'ta DNS'e takılıyor** → `dangerouslyDisableSandbox: true` ile çalıştır; bazen birkaç retry gerekir (15s arayla). Pages build'i `gh api repos/Farmakeus/pedigree-app/pages/builds/latest` ile izle, CDN propagation birkaç dk sürebilir.
+- **git push iki tuzak:** (1) sandbox'ta DNS'e takılabilir → `dangerouslyDisableSandbox: true` ile çalıştır (bazen 15s arayla birkaç retry). (2) **Push YETKİSİ:** `gh` iki hesapla girişli olabilir (`ozanvural-md` aktif + `Farmakeus`); repo **Farmakeus**'a ait, `ozanvural-md` aktifken push **403** verir. Çözüm: `gh auth switch --user Farmakeus` → `git push origin main` → `gh auth switch --user ozanvural-md` (eski aktif hesabı geri koy). Pages build'i `gh api repos/Farmakeus/pedigree-app/pages/builds/latest` ile izle.
 - Her commit `Co-Authored-By` satırıyla imzalanır — **mevcut model imzanı kullan** (bu oturum: Claude Opus 4.8).
 - Değişiklik sonrası `runAllTests()` + JS syntax kontrolü; commit öncesi.
 - Demo bağlamı: 8-15 üyeli pedigriler; 50+ test edilmedi.
