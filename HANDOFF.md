@@ -36,7 +36,7 @@
 
 ## 3. Bu Session'da Yapılanlar (commit `f44198a` ÜZERİNE)
 
-### 🔒 KVKK katmanı + AI kopyala/yapıştır (2026-11-21)
+### 🔒 KVKK katmanı + AI kopyala/yapıştır (`5903a34`, CANLIDA) · dark-tema modaller (`50e6724`) · 6 auto-layout bug fix (`e25d4eb`)
 - **Tetikleyen:** genetik uzmanı arkadaş geri bildirimi (isim + varyant birlikte → KVKK özel nitelikli veri) ve OPX (Open Pedigree X) karşılaştırması.
 - **İlk açılış KVKK bildirimi** (`#kvkkModalOverlay`, `openKvkkNotice/ackKvkkNotice`, `KVKK_KEY`): tarayıcı başına 1 kez, turdan ÖNCE; "Anladım" sonrası tur başlar. Aynı metin Yardım'da "Veri Güvenliği ve KVKK" bölümü (aynı `kvkk.*` i18n anahtarları).
 - **Ad alanı:** yer tutucu artık gerçek isim önermiyor ("Ör: Proband, Anne, A.Y."), altında KVKK uyarısı (`hint.name.kvkk`); hızlı düzenleme ad alanı da aynı anahtara bağlandı.
@@ -44,7 +44,7 @@
 - **AI:** doğrudan Anthropic API yolu + API anahtarı alanı kaldırıldı. "AI talimatını kopyala" → kullanıcı kendi AI'ına yapıştırır → dönen satırlar `fhCleanPastedLines` ile temizlenip (kod çiti, madde/numara, JSON tırnağı, "...:" giriş satırı) parser'a gider. Pano engelliyse elle-kopyala penceresi.
 - **+7 test → 98/98.** Önizlemede ilk açılış akışı, kopyalama (yedek dahil), yapıştır→kur, isimsiz paylaşım, koyu tema + EN doğrulandı.
 
-> **Canlıda: `8f3b522` (PUSH EDİLDİ, Pages build OK, doğrulandı).** İçerik: penetrans/fenokopi + recurrence + overlay + **5 review bulgusunun HEPSİ düzeltildi** + adversarial review'da çıkan döngüsel-ata DoS hardening. 91/91 test.
+> **En güncel canlı commit: `5903a34`** (KVKK + AI kopyala-yapıştır). `8f3b522` = penetrans/fenokopi + recurrence + overlay + 5 review bulgusu + döngüsel-ata DoS hardening (artık canlı geçmişin bir parçası). **98/98 test.**
 
 ### 🚧 #6 Eksik penetrans + fenokopi + recurrence + canvas overlay (WIP — lokal checkpoint, push'lanmadı)
 - **Eksik penetrans `f` + fenokopi `c`** (kontrol çubuğunda %, varsayılan 100/0): `penetrance(g,sex,pattern,f,c)` = risk-altı→`f`, değilse→`c`. "Etkilenmiş" artık **yumuşak kanıt** (genotip pin'i DEĞİL); "taşıyıcı" sabit pin kalır. **Geri uyumluluk:** affected hard-pin yalnızca `fullPen=(f===1&&c===0)` dalında korunur (q=0 köşe durumları için). `priorDistribution`/`fullJointClamped`→`buildDomains`→`pinnedDomain` zincirine `fullPen` threaded.
@@ -106,26 +106,17 @@ Visual polish + multi-select + bağlantı sağ-tık menüsü + fenotip/ikiz/kard
 
 ## 4. Devam Eden İş — Şu An Nerede Kaldık?
 
-### ✅ Son durum
-- **#6 Penetrans/fenokopi + recurrence + overlay** kodlandı, **91/91 test geçiyor**, tarayıcıda doğrulandı. ✅ **PUSH EDİLDİ — canlı `8f3b522`, Pages build OK.** Adversarial review'ın çıkardığı **5 bulgunun HEPSİ düzeltildi** (bu oturumun ikinci review'i ek bir döngüsel-ata DoS bulgusu da çıkardı → düzeltildi).
-- Önceki: `38c0321`'e kadar **canlıda** (olasılık hesaplayıcı dahil).
+### ✅ Son durum — PROJE FİİLEN TAMAMLANMIŞ
+Tüm planlanan işler bitti, test edildi, **canlıda** (`5903a34`, Pages build **built** + doğrulandı). Working tree **temiz**, local = origin/main. **98/98 test.**
 
-### 🎯 SIRADAKİ İŞ — yarın: önce #6 review bulgularını düzelt, sonra push
-**Düzeltilecek review bulguları (önem sırasına göre):**
-1. ✅ **DÜZELTİLDİ — HIGH recurrence q=0 + (f<1, c=0) süreksizliği:** Kök fix uygulandı: `pinnedDomain`'in affected hard-pin'i artık `fullPen` yerine **`c===0`** ile kontrol ediliyor (param `fullPen`→`pinAffected` olarak yeniden adlandırıldı; `pinAffected: (c===0)` joint/posterior/recurrence yollarına thread edildi — `buildDomains` opts, `fullJointClamped`, `priorDistribution`, `analyzeMember` posterior-space). Mantık: `c===0` iken etkilenmiş birey genotip-normal OLAMAZ → bu bir genotip GERÇEĞİ, kısıtlama hiç kütle kaybetmez ama q=0 collapse'ını {Aa,aa} içinde min-mutant=Aa'ya yönlendirir → `penetrance(Aa)=f` → doğru. q>0'da eski yumuşak-kanıt davranışıyla **bit-bit aynı** (regresyon yok); yalnız q=0 dejenere durumu onarılır. **+4 regresyon testi** (RP11: AD q=0 f=0.8 etkilenmiş-baba×normal=0.40 + VALID + f=0.99=0.495; RP12: AR q=0 f=0.5 etkilenmiş×etkilenmiş=0.50). RP9 (c=0.10) etkilenmedi. **Tüm paket 91/91**, UI'da recurrence paneli "Hesaplanamadı" yerine "P(etkilenmiş) 40% (2/5)" gösteriyor. Node + tarayıcı + UI ile doğrulandı.
-2. ✅ **DÜZELTİLDİ — MEDIUM prior, ata fenotiplerini koşullamıyordu:** `priorDistribution` artık `withEvidence=true` ile (hedefin KENDİ fenotipi hariç — `makeFactor`'a `phantomId=target.id` geçilerek mevcut skip mekanizması yeniden kullanıldı) enumerate ediliyor; ata fenotipleri her f/c'de yumuşak kanıt olarak prior'a giriyor. Yan etki: tam-penetrans `c=0` durumda da prior düzeldi (örn. etkilenmemiş tam-penetrans bir ebeveyn artık risk-altı genotipte oturamaz). #1'in `pinAffected:(c===0)` hard-pin'i korundu (q=0 founder collapse'ını önler; soft-evidence ile birlikte çalışır). **Posterior değişmedi** (joint-tabanlı), yalnız prior satırı + audit tablosu keskinleşti. **+2 regresyon testi** (RP13: AD q=0.1 etkilenmiş-baba × etkilenmemiş-anne → çocuk prior P(etkilenmiş)=10/19, prior'da çocuk aa=0; eski az-koşullu prior ~0.574 + sahte aa veriyordu). Tüm O1–O8/konsanguinite/lone-founder oracle'ları korundu. **Tüm paket 91/91**, UI'da prior paneli "52.6% (10/19)" gösteriyor.
-3. ✅ **DÜZELTİLDİ — LOW q=0 + tam penetrans + etkilenmiş founder TARGET (posteriorValid=false):** `makeFactor`'da YALNIZ clamp'lı founder için, `q===0` iken founder prior q'su `1e-12`'ye floor'lanıyor; böylece lider-mertebe sıralaması AA~1, Aa~2q, aa~q² korunuyor ve `c=0` etkilenmiş-kanıtı AA'yı eleyince textbook q→0⁺ limiti seçiliyor (AD→Aa=1, AR→aa=1, XLR male→XaY=1). Epsilon yalnız clamp'lı founder'a + tam q=0'a dokunur; q>0 ve diğer founder'lar etkilenmez. **+3 regresyon testi** (RP14). *Not (kozmetik, kapsam dışı):* prior epsilon almadığı için q=0 etkilenmiş-founder'da prior satırı AA=1 / conditional=0 gösterirken posterior Aa≈1 — posterior doğru, yalnız audit satırı bu köşe durumda tutarsız görünür.
-4. ✅ **DÜZELTİLDİ — LOW kendiyle-eş recurrence + (review'da çıkan DoS) döngüsel ata:** `analyzeRecurrence` `mom.id===dad.id` → `{error:'self-couple'}` döndürüyor; `sanitizeImportedFamily` self-partnership'leri zaten düşürüyordu, **ek olarak self/döngü parent-child link'lerini de düşürüyor** (`p1===c||p2===c||p1===p2`, UI'nın `addParentChild` kuralıyla tutarlı). **Adversarial review #4'ün yarım kaldığını buldu:** kötü niyetli import (`{parent1:1,childId:1}` veya 2-düğüm döngü) sanitizer'dan geçip `topoOrder`'da sonsuz özyineleme → **stack overflow / DoS** (trust boundary'de). `topoOrder`'a `onStack` döngü guard'ı eklendi → her döngü artık crash yerine sonlu sonuç (legit DAG'lar etkilenmez). **+3 regresyon testi** (RP17: sanitizer self-link düşürür, geçerli link kalır, motor döngüde overflow etmez).
-5. ✅ **DÜZELTİLDİ — LOW `probFindPartner` boşanmış eşi seçebiliyor:** artık önce güncel (`!divorced`) eş seçiliyor, boşanmış eş yalnız başka eş yoksa fallback; self-partnership atlanıyor. **+3 regresyon testi** (RP16).
-> Düzeltmeler **adversarial review workflow** (3 lens × çürütme doğrulaması) ile denetlendi: 20 aday → 2 gerçek (biri #3'ün matematiksel sağlamlığını TEYİT etti, diğeri yukarıdaki #4 DoS eksikliğiydi → düzeltildi), 18 reddedildi. #1/#2/#5 review'dan temiz geçti. Önceki review bulgu dökümü: `tasks/wi0a6odk0.output`; bu oturumun review'i: `tasks/ww3ta1i01.output`.
+Tamamlananlar (hepsi canlıda): #1 aile öyküsü özeti · metin→pedigri · #2 validation (obligat taşıyıcı) · #5 genotip olasılık hesaplayıcı (prior+Bayes) · #6 penetrans/fenokopi + recurrence riski + canvas overlay (5 review bulgusu + döngüsel-ata DoS hardening düzeltildi) · güvenlik sertleştirme (stored-XSS / DoS / proto-pollution / CSV enjeksiyonu kapatıldı, jsPDF SRI-pinned) · KVKK gizlilik katmanı + AI kopyala-yapıştır · dark-tema modaller · 6 auto-layout bug fix.
 
-**Sonra:**
-6. ✅ **5 bulgu + DoS hardening düzeltildi, PUSH EDİLDİ (`8f3b522`), Pages build OK, canlı doğrulandı.**
-7. **Bekleyen 3 ürün kararı** (güvenlik denetiminden, kod açığı değil — kullanıcıya soruldu, henüz seçmedi):
-   - ✅ ÇÖZÜLDÜ (anahtar tamamen kaldırıldı) — ~~**API anahtarı localStorage vs sessionStorage**: XSS kapandığı için risk çok düştü; yine de sessionStorage/oturum-içi bellek daha güvenli ama her oturum anahtar yeniden girilir (UX maliyeti).~~
-   - ✅ ÇÖZÜLDÜ (uygulama artık veri göndermiyor) — ~~**AI "anonim" toggle yanıltıcı**: serbest metin (isimler dâhil) Anthropic'e olduğu gibi gider; toggle yalnızca ÇIKTIYI gizler. İstenirse gönderilmeden önce gerçek anonimleştirme eklenebilir.~~
-   - **CSP meta yok**: inline-script mimarisi `'unsafe-inline'` gerektirdiğinden tam CSP zor; ama `connect-src`/`img-src` kısıtı, sızıntı kanalını (key exfil) kapatan derinlemesine savunma olabilir — dikkatli denenmeli (export/AI'yi bozmadan).
-3. Opsiyonel #2 genişletme (kullanıcı isterse): X'e bağlı resesif obligat taşıyıcı · iki etkilenmiş ebeveynin sağlam çocuğu (AR'da beklenmez) · konsanguinite + tek-kuşak vurgusu. `fhInheritancePattern()` (Özet) ile `computeValidation()` ayrı duruyor.
+### 🎯 SIRADAKİ İŞ — kritik açık iş YOK; kullanıcı yönlendirsin
+İsteğe bağlı iki iş kaldı (ikisi de "nice-to-have", kritik değil):
+1. **CSP meta etiketi** (derinlemesine savunma): inline-script mimarisi `'unsafe-inline'` gerektirdiğinden tam CSP zor; ama `connect-src`/`img-src` kısıtı, olası sızıntı kanallarını kapatan ek katman olabilir — **export ve AI kopyala-yapıştır akışını bozmadan dikkatli denenmeli.**
+2. **#2 opsiyonel genişletme** (kullanıcı isterse): X'e bağlı resesif obligat taşıyıcı · iki etkilenmiş ebeveynin sağlam çocuğu (AR'da beklenmez) · konsanguinite + tek-kuşak vurgusu. `fhInheritancePattern()` (Özet) ile `computeValidation()` ayrı duruyor.
+
+Aksi halde yeni bir özellik/düzeltme isteği kullanıcıdan gelsin. Önceki review dökümleri: `tasks/wi0a6odk0.output`, `tasks/ww3ta1i01.output`.
 
 ### 🤔 İptal Edilen / İstenmeyenler
 - **#3 Genetik test detay alanı (ACMG)** — kullanıcı istemedi.
@@ -214,7 +205,7 @@ pedigreeApp_kvkkAck_v1          → KVKK bildirimi görüldü (ilk açılışta 
 ### Repo
 - **Owner:** Farmakeus · **Repo:** `Farmakeus/pedigree-app` · **Branch:** `main`
 - **Live:** https://farmakeus.github.io/pedigree-app/
-- **Son commit (canlı):** `8f3b522` = `b52865f` (#6 WIP) + `6fb92f3` (#1) + `0d82131` (#2) + `8f3b522` (#3/#4/#5 & DoS hardening). **PUSH EDİLDİ**, Pages build OK, canlı doğrulandı.
+- **Son commit (canlı):** `5903a34` (KVKK gizlilik katmanı + AI kopyala-yapıştır). Öncekiler: `50e6724` (dark-tema modaller), `e25d4eb` (6 auto-layout bug fix), `8f3b522` (olasılık motoru sertleştirme + #6 review bulguları). **Hepsi PUSH EDİLDİ, Pages build built, canlı doğrulandı. Working tree temiz, local = origin/main.**
 
 ---
 
@@ -239,6 +230,6 @@ Console'da: `runAllTests().allPassed` → `true` olmalı (98 test).
 - **Kullanıcı tercihi**: emoji yerine **Lucide-style SVG ikon**; **basit/mevcut pattern'leri** tercih eder.
 - **XSS**: SVG/innerHTML'e kullanıcı verisi basarken **`fhEscapeHtml()`** kullan.
 - **git push sandbox'ta DNS'e takılıyor** → `dangerouslyDisableSandbox: true` ile çalıştır; bazen birkaç retry gerekir (15s arayla). Pages build'i `gh api repos/Farmakeus/pedigree-app/pages/builds/latest` ile izle, CDN propagation birkaç dk sürebilir.
-- Her commit `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>` ile imzalanır (mevcut model imzanı kullan).
+- Her commit `Co-Authored-By` satırıyla imzalanır — **mevcut model imzanı kullan** (bu oturum: Claude Opus 4.8).
 - Değişiklik sonrası `runAllTests()` + JS syntax kontrolü; commit öncesi.
 - Demo bağlamı: 8-15 üyeli pedigriler; 50+ test edilmedi.
