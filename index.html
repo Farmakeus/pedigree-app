@@ -4576,475 +4576,893 @@ document.getElementById('minimap')?.addEventListener('click', (e) => {
 });
 
 // ======================== PEDIGREE LAYOUT ========================
+// The layout runs in three steps, shared by computeLayout() and renderPedigree():
+//   1. orderRows()   left-to-right order of every generation row. A depth-first walk
+//                    over the family graph keeps each family contiguous and puts a
+//                    spouse's relatives on the side of the marriage; a local search
+//                    then removes the remaining crossings and split couples.
+//   2. placeRows()   X coordinates. Children are pulled under their parents and
+//                    parents over their children; overlaps are resolved exactly and
+//                    symmetrically (never "push everything to the right").
+//   3. routeConnectors()  every horizontal connector gets its own Y lane and every
+//                    descent line a free X channel.
+const LAYOUT_SEP = { couple: 105, sibling: 100, relative: 115, stranger: 200 };
+const layoutOrderCache = new Map(); // structure + hint ranks -> row order (dragging re-renders constantly)
+
+// Index-based view of familyData. Tolerates missing ids, self-couples and cycles.
+function buildFamilyGraph() {
+    const members = familyData.members;
+    const index = new Map();
+    members.forEach((m, i) => { if (!index.has(m.id)) index.set(m.id, i); });
+    const n = members.length;
+    const couples = [], coupleByKey = new Map();
+    const couplesOf = members.map(() => []);
+    const parentsOf = new Array(n).fill(-1); // couple index of the parents
+    const getCouple = (id1, id2) => {
+        let a = index.get(id1), b = index.get(id2);
+        if (a == null) a = b;
+        if (b == null) b = a;
+        if (a == null) return -1;
+        const key = Math.min(a, b) + '-' + Math.max(a, b);
+        if (!coupleByKey.has(key)) {
+            coupleByKey.set(key, couples.length);
+            couplesOf[a].push(couples.length);
+            if (b !== a) couplesOf[b].push(couples.length);
+            couples.push({ a, b, kids: [] });
+        }
+        return coupleByKey.get(key);
+    };
+    familyData.partnerships.forEach(p => {
+        if (index.has(p.partner1) && index.has(p.partner2)) getCouple(p.partner1, p.partner2);
+    });
+    familyData.parentChildLinks.forEach(l => {
+        const k = index.get(l.childId);
+        if (k == null || parentsOf[k] >= 0) return;
+        const c = getCouple(l.parent1, l.parent2);
+        if (c < 0 || couples[c].a === k || couples[c].b === k) return;
+        parentsOf[k] = c;
+        couples[c].kids.push(k);
+    });
+    const twinOf = members.map((m, i) => {
+        const t = m.twinType && m.twinType !== 'none' ? index.get(m.twinPartnerId) : null;
+        return t != null && t !== i && parentsOf[i] >= 0 && parentsOf[t] === parentsOf[i] ? t : -1;
+    });
+
+    // Connected components, and marriages that close a loop (consanguinity, two
+    // siblings marrying two siblings). Such a spouse stays in the own sibship
+    // instead of being pulled over with all relatives.
+    const N = n + couples.length;
+    const adj = Array.from({ length: N }, () => []);
+    couples.forEach((c, ci) => {
+        new Set([c.a, c.b, ...c.kids]).forEach(i => { adj[i].push(n + ci); adj[n + ci].push(i); });
+    });
+    const comp = new Array(N).fill(-1), num = new Array(N).fill(0), low = new Array(N).fill(0);
+    const bridges = new Set();
+    let counter = 0, nComp = 0;
+    for (let s = 0; s < N; s++) {
+        if (num[s]) continue;
+        const stack = [[s, -1, 0]];
+        num[s] = low[s] = ++counter;
+        comp[s] = nComp;
+        while (stack.length) {
+            const top = stack[stack.length - 1], v = top[0];
+            if (top[2] < adj[v].length) {
+                const w = adj[v][top[2]++];
+                if (w === top[1]) continue;
+                if (num[w]) { low[v] = Math.min(low[v], num[w]); continue; }
+                num[w] = low[w] = ++counter;
+                comp[w] = nComp;
+                stack.push([w, v, 0]);
+            } else {
+                stack.pop();
+                const u = top[1];
+                if (u >= 0) {
+                    low[u] = Math.min(low[u], low[v]);
+                    if (low[v] > num[u]) bridges.add(Math.min(u, v) * N + Math.max(u, v));
+                }
+            }
+        }
+        nComp++;
+    }
+    const isBridge = (person, couple) => bridges.has(person * N + n + couple);
+    const gens = [...new Set(members.map(m => Number(m.generation) || 0))].sort((x, y) => x - y);
+    const rowOf = members.map(m => gens.indexOf(Number(m.generation) || 0));
+    return { members, n, couples, couplesOf, parentsOf, twinOf, comp, isBridge, gens, rowOf };
+}
+
+// Decide the left-to-right order of every row. `hint` (optional) holds an X per
+// member that the order should follow unless that costs a crossing or a split;
+// `auto` is then the result without hint, used as an alternative starting point.
+function orderRows(G, hint, auto) {
+    const { n, couples, couplesOf, parentsOf, twinOf, comp, isBridge, rowOf } = G;
+    const mateIn = (c, i) => couples[c].a === i ? couples[c].b : couples[c].a;
+    const hasKin = i => parentsOf[i] >= 0;
+    const rank = i => hint ? hint[i] : i;
+
+    // ---- state: order inside each sibship, left partner per couple, start order ----
+    let sibs = couples.map(c => {
+        const used = new Set(), units = []; // unit = single child, or twins kept together
+        c.kids.forEach(k => {
+            if (used.has(k)) return;
+            const unit = [];
+            for (let t = k; t >= 0 && !used.has(t); t = twinOf[t]) { used.add(t); unit.push(t); }
+            if (hint) unit.sort((x, y) => hint[x] - hint[y]);
+            units.push(unit);
+        });
+        if (hint) {
+            const mean = u => u.reduce((s, i) => s + hint[i], 0) / u.length;
+            units.sort((u, v) => mean(u) - mean(v));
+        }
+        return units;
+    });
+    let left = couples.map(c => {
+        if (hint) return hint[c.b] < hint[c.a] ? c.b : c.a;
+        if (hasKin(c.a) !== hasKin(c.b)) return hasKin(c.a) ? c.a : c.b;
+        return c.a;
+    });
+    if (!hint) {
+        // Multi-partner person sits between the mates
+        for (let i = 0; i < n; i++) {
+            const cs = couplesOf[i].filter(c => couples[c].a !== couples[c].b);
+            if (cs.length < 2) continue;
+            cs.forEach((c, k) => { left[c] = k < cs.length >> 1 ? mateIn(c, i) : i; });
+        }
+        // Two families joined by a marriage meet at the edges of their sibships
+        const edgeTaken = couples.map(() => [false, false]); // [left end, right end]
+        const toEdge = (i, right) => {
+            const units = sibs[parentsOf[i]];
+            const unit = units.splice(units.findIndex(u => u.includes(i)), 1)[0];
+            if (right !== (unit[unit.length - 1] === i)) unit.reverse();
+            if (right) units.push(unit); else units.unshift(unit);
+            edgeTaken[parentsOf[i]][right ? 1 : 0] = true;
+        };
+        couples.forEach((c, ci) => {
+            if (c.a === c.b || !hasKin(c.a) || !hasKin(c.b) || parentsOf[c.a] === parentsOf[c.b]) return;
+            const pick = [[c.a, c.b], [c.b, c.a]].find(([l, r]) => !edgeTaken[parentsOf[l]][1] && !edgeTaken[parentsOf[r]][0]);
+            if (!pick) return;
+            left[ci] = pick[0];
+            toEdge(pick[0], true);
+            toEdge(pick[1], false);
+        });
+    }
+    const compRank = [];
+    for (let i = 0; i < n; i++) {
+        if (compRank[comp[i]] == null || rank(i) < compRank[comp[i]]) compRank[comp[i]] = rank(i);
+    }
+    let roots = Array.from({ length: n }, (_, i) => i).sort((x, y) =>
+        compRank[comp[x]] - compRank[comp[y]] || comp[x] - comp[y] ||
+        (hasKin(x) ? 1 : 0) - (hasKin(y) ? 1 : 0) || rowOf[x] - rowOf[y] || rank(x) - rank(y) || x - y);
+
+    // ---- emission: state -> rows ----
+    let rows, starters;
+    const seen = new Uint8Array(n), kidsDone = new Uint8Array(couples.length), climbing = new Uint8Array(couples.length);
+    // Relatives of a child's spouse go outside the child's own aunts and uncles when
+    // those have no children (nobody then separates the child from the spouse).
+    let depth = 0; // recursion guard: whoever is skipped starts a new walk from `roots`
+    const loneBranch = parentsOf.map((f, i) => f >= 0 && couples[f].kids.every(k => k === i || couplesOf[k].every(c => !couples[c].kids.length)));
+    const startMark = new Array(n).fill(null); // where the relatives of a left parent begin
+    function emitKids(c, late) {
+        if (kidsDone[c]) return;
+        kidsDone[c] = 1;
+        sibs[c].forEach(u => u.forEach(k => { if (!seen[k]) emitPerson(k, late); }));
+    }
+    // Emit a person reached from a spouse (or a start person): relatives come along
+    function emitWithKin(i, via) {
+        if (seen[i] || depth > 400) return;
+        const f = parentsOf[i];
+        if (f >= 0 && !kidsDone[f] && !climbing[f]) {
+            if (via >= 0 && !isBridge(i, via)) return; // reached later through the own family
+            climbing[f] = 1;
+            if (loneBranch[i]) startMark[i] = { rows, at: rows.map(row => row.length) };
+            emitWithKin(left[f], -1);
+            emitWithKin(mateIn(f, left[f]), -1);
+            emitKids(f);
+        }
+        if (!seen[i]) emitPerson(i);
+    }
+    function emitPerson(i, late) {
+        if (depth > 400) return;
+        depth++;
+        seen[i] = 1;
+        const cs = couplesOf[i];
+        for (let k = 0; k < cs.length; k++) {
+            const m = mateIn(cs[k], i);
+            if (m === i || left[cs[k]] === i) continue;
+            const mark = hasKin(i) && hasKin(m) && !seen[m] ? startMark[left[parentsOf[i]]] : null;
+            if (mark && mark.rows === rows) {
+                rows = G.gens.map(() => []);
+                emitWithKin(m, cs[k]);
+                mark.rows.forEach((row, r) => row.splice(mark.at[r], 0, ...rows[r]));
+                rows = mark.rows;
+            } else emitWithKin(m, cs[k]);
+            emitKids(cs[k]);
+        }
+        rows[rowOf[i]].push(i);
+        for (let k = cs.length - 1; k >= 0; k--) {
+            const m = mateIn(cs[k], i);
+            if (m !== i && left[cs[k]] !== i) continue;
+            const mine = m !== i && loneBranch[m] ? [] : undefined;
+            emitKids(cs[k], mine);
+            if (m === i) continue;
+            if (late && hasKin(m)) late.push([m, cs[k]]); else emitWithKin(m, cs[k]);
+            if (mine) mine.forEach(([p, c]) => emitWithKin(p, c));
+        }
+        depth--;
+    }
+    function emit() {
+        rows = G.gens.map(() => []);
+        seen.fill(0); kidsDone.fill(0); climbing.fill(0); startMark.fill(null);
+        starters = [];
+        roots.forEach(i => { if (!seen[i]) { starters.push(i); emitWithKin(i, -1); } });
+        return rows;
+    }
+
+    // ---- cost of a set of rows ----
+    const pos = new Int32Array(n);
+    const nets = couples.map(c => {
+        if (!c.kids.length) return null;
+        const band = Math.min(...c.kids.map(k => rowOf[k]));
+        return { c, band, topRow: Math.max(rowOf[c.a], rowOf[c.b]), kids: c.kids.filter(k => rowOf[k] === band), top: 0, lo: 0, hi: 0 };
+    });
+    const bands = G.gens.map((_, r) => nets.filter(t => t && t.band === r));
+    const kidsInside = (s, t) => { let k = 0; for (const i of s.kids) if (pos[i] > t.lo && pos[i] < t.hi) k++; return k; };
+    let hard = 0;
+    function cost(rows) {
+        for (const row of rows) for (let k = 0; k < row.length; k++) pos[row[k]] = k;
+        hard = 0;
+        let soft = 0;
+        for (const c of couples) {
+            if (c.a === c.b || rowOf[c.a] !== rowOf[c.b]) continue;
+            const lo = Math.min(pos[c.a], pos[c.b]), hi = Math.max(pos[c.a], pos[c.b]);
+            if (hi - lo < 2) continue;
+            hard += 12;
+            const row = rows[rowOf[c.a]];
+            for (let k = lo + 1; k < hi; k++) hard += hasKin(row[k]) ? 7 : 2;
+        }
+        for (let i = 0; i < n; i++) {
+            const t = twinOf[i];
+            if (t <= i || rowOf[t] !== rowOf[i]) continue;
+            // A sibling between twins would hang below the tip of their V like a triplet
+            for (let k = Math.min(pos[i], pos[t]) + 1; k < Math.max(pos[i], pos[t]); k++) hard += parentsOf[rows[rowOf[i]][k]] === parentsOf[i] ? 30 : 6;
+        }
+        for (const band of bands) {
+            for (const t of band) {
+                t.top = (pos[t.c.a] + pos[t.c.b]) / 2;
+                t.lo = Infinity; t.hi = -Infinity;
+                for (const k of t.kids) { if (pos[k] < t.lo) t.lo = pos[k]; if (pos[k] > t.hi) t.hi = pos[k]; }
+                if (!hint) for (let x = 1; x < t.kids.length; x++) for (let y = 0; y < x; y++) if (pos[t.kids[y]] > pos[t.kids[x]]) soft += 0.05;
+            }
+            for (let x = 1; x < band.length; x++) for (let y = 0; y < x; y++) {
+                const s = band[x], t = band[y];
+                const dir = s.topRow === t.topRow ? s.top - t.top : 0;
+                if (s.hi < t.lo) { if (dir > 0) hard += 10; }
+                else if (t.hi < s.lo) { if (dir < 0) hard += 10; }
+                else hard += 10 + 10 * Math.min(kidsInside(s, t), kidsInside(t, s));
+            }
+        }
+        if (hint) for (const row of rows) for (let x = 1; x < row.length; x++) for (let y = 0; y < x; y++) if (hint[row[y]] > hint[row[x]]) soft += 0.02;
+        return hard + soft;
+    }
+
+    function search() {
+        // ---- local search on the state ----
+        let best = cost(emit()), bestHard = hard;
+        let budget = Math.max(400, Math.round(120000 / (n + 20)));
+        // apply() changes the state and returns an undo function
+        function attempt(apply) {
+            budget--;
+            const undo = apply();
+            const c = cost(emit());
+            if (c < best - 1e-6) { best = c; bestHard = hard; return true; }
+            undo();
+            return false;
+        }
+        const setLeft = (c, i) => { const old = left[c]; left[c] = i; return () => { left[c] = old; }; };
+        const moveUnit = (units, from, to) => {
+            units.splice(to, 0, units.splice(from, 1)[0]);
+            return () => units.splice(from, 0, units.splice(to, 1)[0]);
+        };
+        for (let improved = true; improved && best > 1e-6 && budget > 0;) {
+            improved = false;
+            couples.forEach((c, ci) => {
+                if (c.a !== c.b && budget > 0 && attempt(() => setLeft(ci, mateIn(ci, left[ci])))) improved = true;
+            });
+            sibs.forEach(units => {
+                for (let i = 0; i < units.length && budget > 0; i++) {
+                    if (units[i].length > 1 && attempt(() => { const u = units[i]; u.reverse(); return () => u.reverse(); })) improved = true;
+                    for (let j = 0; j < units.length && budget > 0; j++) {
+                        const atEnd = j === 0 || j === units.length - 1;
+                        if (i !== j && (atEnd || units.length <= 6 || Math.abs(i - j) === 1) && attempt(() => moveUnit(units, i, j))) { improved = true; break; }
+                        if (!atEnd || !bestHard) continue;
+                        // Same move, turning the marriage towards the outside
+                        const k = units[i][j === 0 ? 0 : units[i].length - 1];
+                        const cs = couplesOf[k].filter(c => mateIn(c, k) !== k && (left[c] === k) === (j === 0));
+                        if (cs.length && attempt(() => {
+                            const undo = [moveUnit(units, i, j), ...cs.map(c => setLeft(c, j === 0 ? mateIn(c, k) : k))];
+                            return () => undo.reverse().forEach(f => f());
+                        })) { improved = true; break; }
+                    }
+                }
+            });
+            for (let i = 1; i < starters.length && bestHard && budget > 0; i++) {
+                const x = starters[i - 1], y = starters[i];
+                if (comp[x] !== comp[y]) continue;
+                if (attempt(() => {
+                    const px = roots.indexOf(x), py = roots.indexOf(y);
+                    roots[px] = y; roots[py] = x;
+                    return () => { roots[px] = x; roots[py] = y; };
+                })) improved = true;
+            }
+        }
+
+        // ---- local search on the rows: move a whole sibship (or one sibling) with its mates ----
+        let cur = emit();
+        best = cost(cur); bestHard = hard;
+        const tied = (i, j) => couplesOf[i].some(c => mateIn(c, i) === j);
+        const chunksOf = (row, wide) => {
+            const chunks = [];
+            row.forEach((i, k) => {
+                const j = row[k - 1];
+                if (k && (tied(i, j) || (wide && hasKin(i) && parentsOf[i] === parentsOf[j]))) chunks[chunks.length - 1].push(i);
+                else chunks.push([i]);
+            });
+            return chunks;
+        };
+        const tryRow = (r, chunks) => {
+            const old = cur[r];
+            cur[r] = [].concat(...chunks);
+            budget--;
+            const c = cost(cur);
+            if (hard < bestHard || (hint && hard === bestHard && c < best - 1e-6)) { best = c; bestHard = hard; return true; }
+            cur[r] = old;
+            return false;
+        };
+        // Order the chunks of a row by where their children (or parents) are
+        const sortByRelatives = (r, below) => {
+            cost(cur);
+            const keyed = chunksOf(cur[r], true).map((chunk, k, all) => {
+                const at = [];
+                chunk.forEach(i => {
+                    if (below) couplesOf[i].forEach(c => couples[c].kids.forEach(x => at.push(pos[x])));
+                    else if (hasKin(i)) at.push(pos[couples[parentsOf[i]].a]);
+                });
+                return { chunk, k, at: at.length ? at.reduce((x, y) => x + y, 0) / at.length : null };
+            });
+            keyed.forEach((e, k) => { if (e.at == null) e.at = k ? keyed[k - 1].at : -1; }); // childless: stay behind the left neighbour
+            return tryRow(r, keyed.sort((x, y) => x.at - y.at || x.k - y.k).map(e => e.chunk));
+        };
+        budget = Math.max(400, Math.round(150000 / (n + 20)));
+        for (let improved = true; improved && bestHard && budget > 0;) {
+            improved = false;
+            for (let r = cur.length - 1; r >= 0; r--) if (sortByRelatives(r, true)) improved = true;
+            for (let r = 0; r < cur.length; r++) if (sortByRelatives(r, false)) improved = true;
+            for (let r = 0; r < cur.length; r++) for (const wide of [true, false]) {
+                for (let again = true; again && budget > 0;) {
+                    again = false;
+                    const chunks = chunksOf(cur[r], wide);
+                    for (let i = 0; i < chunks.length && !again; i++) for (let j = 0; j < chunks.length && !again && budget > 0; j++) {
+                        const rest = chunks.slice();
+                        const moved = rest.splice(i, 1)[0];
+                        const at = version => [...rest.slice(0, j), version, ...rest.slice(j)];
+                        again = (i !== j && tryRow(r, at(moved))) || (moved.length > 1 && tryRow(r, at(moved.slice().reverse())));
+                        if (again) improved = true;
+                    }
+                }
+            }
+            // Same drawing mirrored from some row downwards: keep what the user placed
+            if (hint) for (let r = 0; r < cur.length; r++) {
+                const next = cur.map((row, k) => k < r ? row : row.slice().reverse()), c = cost(next);
+                if (hard <= bestHard && c < best - 1e-6) { cur = next; best = c; bestHard = hard; improved = true; }
+            }
+        }
+        // A family (or a single unconnected person) placed on the canvas goes into the
+        // gap where it was put, also when that gap lies inside another family
+        if (hint) for (let c = 0, nComp = Math.max(...comp.slice(0, n)) + 1; c < nComp && nComp > 1; c++) {
+            const own = cur.map(row => row.filter(i => comp[i] === c)), rest = cur.map(row => row.filter(i => comp[i] !== c));
+            const at = own.map((o, r) => {
+                const x = o.reduce((s, i) => s + hint[i], 0) / o.length;
+                return rest[r].filter(i => hint[i] < x).length;
+            });
+            for (const d of [0, -1, 1]) {
+                const next = rest.map((row, r) => { const k = Math.max(0, at[r] + d); return [...row.slice(0, k), ...own[r], ...row.slice(k)]; });
+                const v = cost(next);
+                if (v < best - 1e-6) { best = v; bestHard = hard; cur = next; }
+            }
+        }
+        return { rows: cur, cost: best, hard: bestHard, sibs, left, roots };
+    }
+
+    const result = search();
+    if (!auto || result.hard <= auto.hard) return result;
+    // The user's order led into a dead end: adapt the automatic one (or its mirror image)
+    const copy = mirrored => {
+        const flip = list => mirrored ? list.slice().reverse() : list.slice();
+        sibs = auto.sibs.map(units => flip(units).map(flip));
+        left = auto.left.map((l, c) => mirrored ? mateIn(c, l) : l);
+        roots = flip(auto.roots);
+        return cost(emit());
+    };
+    if (copy(true) >= copy(false)) copy(false); else copy(true);
+    const second = search();
+    return second.cost < result.cost ? second : result;
+}
+
+// X coordinates for ordered rows: least-squares pull towards the family ideals,
+// each row solved exactly under minimum distances (pool-adjacent-violators).
+function placeRows(G, rows, hint, isCustom) {
+    const { members, n, couples, couplesOf, parentsOf, comp, rowOf } = G;
+    const x = new Float64Array(n), goal = new Float64Array(n), weight = new Float64Array(n);
+    const isCouple = (i, j) => couplesOf[i].some(c => couples[c].a === j || couples[c].b === j);
+    const offsets = rows.map(row => {
+        let s = 0;
+        return row.map((i, k) => {
+            if (!k) return 0;
+            const j = row[k - 1];
+            s += isCouple(i, j) ? LAYOUT_SEP.couple
+                : comp[i] !== comp[j] ? (isCustom[i] || isCustom[j] ? LAYOUT_SEP.sibling : LAYOUT_SEP.stranger)
+                : parentsOf[i] >= 0 && parentsOf[i] === parentsOf[j] ? LAYOUT_SEP.sibling : LAYOUT_SEP.relative;
+            return s;
+        });
+    });
+    function solveRow(r) {
+        const row = rows[r], off = offsets[r], blocks = [];
+        let moved = 0;
+        for (let k = 0; k < row.length; k++) {
+            let w = weight[row[k]], s = w * (goal[row[k]] - off[k]), count = 1;
+            while (blocks.length && blocks[blocks.length - 1].s / blocks[blocks.length - 1].w > s / w) {
+                const b = blocks.pop();
+                w += b.w; s += b.s; count += b.count;
+            }
+            blocks.push({ w, s, count });
+        }
+        let k = 0;
+        for (const b of blocks) for (let c = 0; c < b.count; c++, k++) {
+            const v = b.s / b.w + off[k];
+            moved = Math.max(moved, Math.abs(v - x[row[k]]));
+            x[row[k]] = v;
+        }
+        return moved;
+    }
+    rows.forEach((row, r) => row.forEach((i, k) => {
+        goal[i] = hint ? hint[i] : offsets[r][k] - offsets[r][row.length - 1] / 2;
+        weight[i] = 1;
+    }));
+    rows.forEach((_, r) => solveRow(r));
+
+    const fams = couples.filter(c => c.kids.length).map(c => ({ c, shift: 0 }));
+    const famOf = new Array(n).fill(null), famsOver = members.map(() => []);
+    fams.forEach(f => {
+        f.c.kids.forEach(k => { famOf[k] = f; });
+        famsOver[f.c.a].push(f);
+        if (f.c.b !== f.c.a) famsOver[f.c.b].push(f);
+        // An only child dragged sideways keeps its distance to the parents
+        const k = f.c.kids[0];
+        if (f.c.kids.length === 1 && isCustom[k]) f.shift = hint[k] - (hint[f.c.a] + hint[f.c.b]) / 2;
+        if (Math.abs(f.shift) < 20) f.shift = 0; // snap to a straight line
+    });
+    // Tightest spacing inside each sibship: subtree outlines (row -> [left, right],
+    // relative to the person) are packed from the left and from the right; the
+    // average of both leaves unmarried siblings evenly between their neighbours.
+    const place = new Int32Array(n), shapes = new Array(n), slack = new Array(n).fill(null);
+    rows.forEach(row => row.forEach((i, k) => { place[i] = k; }));
+    const clearance = (s, t) => { // minimal distance between the origins of two outlines
+        let d = LAYOUT_SEP.sibling;
+        for (const r in s) if (t[r]) d = Math.max(d, s[r][1] - t[r][0] + (s[r][2] || t[r][2] ? LAYOUT_SEP.relative : LAYOUT_SEP.sibling));
+        return d;
+    };
+    const include = (s, t, dx) => {
+        for (const r in t) {
+            if (!s[r]) s[r] = [Infinity, -Infinity, 1];
+            s[r][0] = Math.min(s[r][0], t[r][0] + dx);
+            s[r][1] = Math.max(s[r][1], t[r][1] + dx);
+        }
+    };
+    let depth = 0; // recursion guard
+    function shapeOf(i) {
+        if (shapes[i]) return shapes[i];
+        const shape = shapes[i] = { [rowOf[i]]: [0, 0, 0] };
+        if (depth > 400) return shape;
+        depth++;
+        const groups = couplesOf[i].filter(c => !couples[c].packed && Math.min(rowOf[couples[c].a], rowOf[couples[c].b]) === rowOf[i])
+            .map(c => ({ c: couples[c], mate: couples[c].a === i ? couples[c].b : couples[c].a }))
+            .sort((g, h) => place[g.mate] - place[h.mate]);
+        groups.forEach(g => { g.c.packed = true; });
+        groups.forEach(g => { g.shape = packKids(g.c); });
+        let gap = LAYOUT_SEP.couple; // several marriages: couples move apart until their children fit
+        for (let k = 1; k < groups.length; k++) gap = Math.max(gap, clearance(groups[k - 1].shape, groups[k].shape));
+        const nLeft = groups.filter(g => place[g.mate] < place[i]).length;
+        groups.forEach((g, k) => {
+            const slot = k < nLeft ? k - nLeft : g.mate === i ? 0 : k - nLeft + 1; // couples from the centre person
+            const row = shape[rowOf[i]];
+            row[0] = Math.min(row[0], slot * gap); row[1] = Math.max(row[1], slot * gap); row[2] = 1;
+            include(shape, g.shape, (slot - Math.sign(slot) / 2) * gap);
+        });
+        depth--;
+        return shape;
+    }
+    function packKids(c) {
+        const ks = c.kids.slice().sort((a, b) => place[a] - place[b]), m = ks.length;
+        const sh = ks.map(shapeOf), fromLeft = ks.map(() => 0), fromRight = ks.map(() => 0), out = {};
+        for (let a = 1; a < m; a++) for (let b = 0; b < a; b++) {
+            fromLeft[a] = Math.max(fromLeft[a], fromLeft[b] + clearance(sh[b], sh[a]));
+        }
+        for (let a = m - 1; a >= 0; a--) {
+            fromRight[a] = fromLeft[m - 1];
+            for (let b = a + 1; b < m; b++) fromRight[a] = Math.min(fromRight[a], fromRight[b] - clearance(sh[a], sh[b]));
+        }
+        const at = ks.map((_, a) => (fromLeft[a] + fromRight[a]) / 2);
+        const mean = at.reduce((s, v) => s + v, 0) / Math.max(1, m);
+        ks.forEach((k, a) => {
+            include(out, sh[a], at[a] - mean);
+            if (a && rowOf[k] === rowOf[ks[a - 1]]) slack[k] = { prev: ks[a - 1], gap: at[a] - at[a - 1] };
+        });
+        return out;
+    }
+    couples.forEach(c => { c.packed = false; });
+    rows.forEach(row => row.forEach(shapeOf));
+    const nextSib = new Array(n).fill(null);
+    slack.forEach((s, i) => { if (s) nextSib[s.prev] = { next: i, gap: s.gap }; });
+
+    const ties = members.map(() => []);
+    couples.forEach(c => {
+        if (c.a === c.b || rowOf[c.a] !== rowOf[c.b]) return;
+        // A spouse the user pulled away stays away; a newly added one sits next to the partner
+        const placed = (i, j) => isCustom[i] && (isCustom[j] || (!famOf[i] && famOf[j]));
+        const gap = Math.max(LAYOUT_SEP.couple, placed(c.a, c.b) || placed(c.b, c.a) ? Math.abs(hint[c.a] - hint[c.b]) : 0);
+        ties[c.a].push({ mate: c.b, gap });
+        ties[c.b].push({ mate: c.a, gap });
+    });
+    const gapToParents = f => { // how far the children sit left of where they belong
+        let s = 0;
+        for (const k of f.c.kids) s += x[k];
+        return (x[f.c.a] + x[f.c.b]) / 2 + f.shift - s / f.c.kids.length;
+    };
+    const SIBLING_PULL = 0.5;
+    const released = new Float64Array(n); // custom positions that had to yield
+    function relax(sweeps) {
+        for (let it = 0; it < sweeps; it++) {
+            let moved = 0;
+            for (let q = 0; q < rows.length * 2; q++) {
+                const r = q < rows.length ? q : rows.length * 2 - 1 - q;
+                const row = rows[r], off = offsets[r];
+                for (const f of fams) f.d = gapToParents(f);
+                for (let k = 0; k < row.length; k++) {
+                    const i = row[k], xi = x[i];
+                    // goal = weighted mean of all pulls on this person (w: sum of weights, s: weighted moves)
+                    let w = 0.0003, s = hint ? w * (hint[i] - xi) : 0;
+                    const f = famOf[i], over = famsOver[i], tied = ties[i], p = slack[i], q = nextSib[i];
+                    if (f) {
+                        const u = 2 / f.c.kids.length;
+                        w += u; s += u * f.d;
+                        if (f.shift) { w += 0.1; s += 0.1 * (hint[i] - xi); }
+                    } else if (isCustom[i]) { const h = 0.3 * (1 - released[i]); w += h; s += h * (hint[i] - xi); }
+                    for (let g = 0; g < over.length; g++) { w += 1; s -= over[g].d; }
+                    for (let g = 0; g < tied.length; g++) {
+                        const d = x[tied[g].mate] - xi;
+                        w += 0.2; s += 0.1 * (d > 0 ? d - tied[g].gap : d + tied[g].gap);
+                    }
+                    // Siblings close ranks as far as their subtrees allow
+                    if (p) { const d = xi - x[p.prev] - p.gap; if (d > 0) { w += SIBLING_PULL; s -= SIBLING_PULL * d / 2; } }
+                    if (q) { const d = x[q.next] - xi - q.gap; if (d > 0) { w += SIBLING_PULL; s += SIBLING_PULL * d / 2; } }
+                    // Faint contraction keeps the drawing compact
+                    if (!hint) {
+                        if (k) { w += 0.002; s -= 0.001 * (xi - x[row[k - 1]] - off[k] + off[k - 1]); }
+                        if (k + 1 < row.length) { w += 0.002; s += 0.001 * (x[row[k + 1]] - xi - off[k + 1] + off[k]); }
+                    }
+                    goal[i] = xi + 1.3 * s / w; // over-relaxed
+                    weight[i] = w;
+                }
+                moved = Math.max(moved, solveRow(r));
+            }
+            if (moved < 0.03) break;
+        }
+    }
+    relax(250);
+
+    // Manual placement yields to a clean drawing:
+    let clamped = false;
+    // a placed parent, where the children cannot be centred below it,
+    fams.forEach(f => {
+        const yields = hint ? Math.min(1, (Math.abs(gapToParents(f)) - 5) / 30) : 0; // gradual: no jump while dragging
+        if (yields > 0) [f.c.a, f.c.b].forEach(i => { if (isCustom[i] && !famOf[i]) { released[i] = Math.max(released[i], yields); clamped = true; } });
+    });
+    // and a dragged only child, where its connector would run past other families
+    fams.forEach(f => {
+        if (!f.shift) return;
+        const k = f.c.kids[0], mid = (x[f.c.a] + x[f.c.b]) / 2, dir = Math.sign(f.shift);
+        let room = Math.abs(f.shift);
+        rows.forEach((row, r) => {
+            if (r === rowOf[f.c.a] || r === rowOf[k]) row.forEach(i => {
+                if (i === f.c.a || i === f.c.b || i === k || couplesOf[i].some(c => couples[c].a === k || couples[c].b === k)) return;
+                const d = (x[i] - mid) * dir;
+                if (d > 0) room = Math.min(room, Math.max(0, d - (r === rowOf[k] ? LAYOUT_SEP.sibling : 0)));
+            });
+        });
+        if (room < Math.abs(f.shift) - 1) { f.shift = room * dir; clamped = true; }
+    });
+    if (clamped) relax(250);
+    return x;
+}
+
 function computeLayout() {
     const members = familyData.members;
     if (members.length === 0) return { positions: {}, width: 0, height: 0 };
 
-    const NODE_W = 60;
-    const NODE_H = 60;
-    const H_GAP = 40;
-    const V_GAP = 140;
-    const MARGIN = 80;
-    const NODE_R = 25;
+    const NODE_H = 60, V_GAP = 140, MARGIN = 80, NODE_R = 25;
+    const G = buildFamilyGraph();
+    const cachedOrder = (hint, auto) => {
+        // Only the left-to-right ranks count, so the cache key covers the whole input
+        const rank = hint && [];
+        if (hint) G.members.map((_, i) => i).sort((a, b) => hint[a] - hint[b] || a - b).forEach((i, k) => { rank[i] = k; });
+        const key = G.rowOf.join() + '|' + G.couples.map(c => c.a + '-' + c.b + ':' + c.kids.join()).join(';') + '|' + G.twinOf.join() + '|' + (rank || '');
+        let res = layoutOrderCache.get(key);
+        if (!res) {
+            res = orderRows(G, rank, auto);
+            if (layoutOrderCache.size > 40) layoutOrderCache.clear();
+            layoutOrderCache.set(key, res);
+        }
+        return res;
+    };
 
-    // Group by generation
-    const generations = {};
-    members.forEach(m => {
-        if (!generations[m.generation]) generations[m.generation] = [];
-        generations[m.generation].push(m);
-    });
+    // Automatic layout, ignoring manual placement
+    const isCustom = members.map(m => m.customX != null && isFinite(m.customX));
+    const none = members.map(() => false);
+    const auto = cachedOrder(null);
+    if (!auto.xs) {
+        const raw = placeRows(G, auto.rows, null, none), minX = Math.min(...raw);
+        auto.xs = raw.map(v => v - minX + MARGIN + NODE_H / 2);
+    }
+    let xs = auto.xs;
 
-    const genKeys = Object.keys(generations).map(Number).sort((a, b) => a - b);
-
-    // ============ HIERARCHICAL TOP-DOWN ORDERING ============
-    // For each generation, build "blocks" (units that stay together in layout):
-    //   - A block = a partnership (couple/triple) OR a single individual
-    //   - Children of the same parent couple are grouped by their birth order
-    // Sort blocks left→right by position derived from upper generation (parents)
-    // This produces a tree-like layout where families don't cross over.
-
-    // Helper: get partner IDs of a member within the same generation
-    function getPartnersInGen(memberId, genMembers) {
-        const ids = new Set();
-        familyData.partnerships.forEach(p => {
-            if (p.partner1 === memberId && genMembers.find(m => m.id === p.partner2)) ids.add(p.partner2);
-            if (p.partner2 === memberId && genMembers.find(m => m.id === p.partner1)) ids.add(p.partner1);
+    if (isCustom.some(Boolean)) {
+        // Second pass around the user's placement. Members without customX get an
+        // estimate: automatic X, moved along with the majority of their siblings
+        // (or their row) when those were placed.
+        const median = list => list.sort((a, b) => a - b)[(list.length - 1) >> 1];
+        const drift = i => isCustom[i] ? members[i].customX - xs[i] : 0;
+        const rowDrift = j => median(members.map((_, i) => i).filter(i => G.rowOf[i] === G.rowOf[j] && G.comp[i] === G.comp[j]).map(drift)); // own family only
+        const hint = members.map((m, i) => {
+            if (isCustom[i]) return Number(m.customX);
+            const f = G.parentsOf[i], c = G.couples[f];
+            if (c && !c.kids.some(k => isCustom[k]) && (isCustom[c.a] || isCustom[c.b])) { // new child of placed parents
+                return xs[i] + (isCustom[c.a] && isCustom[c.b] ? (drift(c.a) + drift(c.b)) / 2 : drift(c.a) + drift(c.b));
+            }
+            return xs[i] + (f >= 0 && G.couples[f].kids.length > 1 ? median(G.couples[f].kids.map(drift)) : rowDrift(i));
         });
-        return [...ids];
+        xs = placeRows(G, cachedOrder(hint, auto).rows, hint, isCustom);
     }
 
-    // Track member's "lineage anchor X" — derived from parent midpoint (assigned during top-down pass)
-    const lineageX = {};
-
-    genKeys.forEach((gen, genIdx) => {
-        const genMembers = generations[gen];
-
-        // Step 1: Compute lineage X for each member
-        genMembers.forEach(m => {
-            const parentLink = familyData.parentChildLinks.find(l => l.childId === m.id);
-            if (parentLink && lineageX[parentLink.parent1] != null && lineageX[parentLink.parent2] != null) {
-                lineageX[m.id] = (lineageX[parentLink.parent1] + lineageX[parentLink.parent2]) / 2;
-            }
-        });
-
-        // Step 2: Build blocks
-        //   - A "couple-block" with central person + their partners (siblings of this person also attached)
-        //   - Members without partners and without joined siblings are single-blocks
-        const blocks = []; // each block: { members: [member array, in left-to-right order], anchorX }
-        const placedInBlock = new Set();
-
-        // Helper: pick anchor X for sorting blocks
-        function blockAnchor(membersArr) {
-            // Use lineage X if available, else partnership-based, else infinity (sort to end)
-            const xs = membersArr.map(m => lineageX[m.id]).filter(x => x != null);
-            if (xs.length > 0) return xs.reduce((a, b) => a + b, 0) / xs.length;
-            return Infinity;
-        }
-
-        // Build couple-blocks: for each member, if they have partner(s) in this gen, they form a block
-        // We process members in original order to be deterministic
-        genMembers.forEach(m => {
-            if (placedInBlock.has(m.id)) return;
-            const partners = getPartnersInGen(m.id, genMembers);
-            if (partners.length === 0) return; // single, handle later
-
-            // For multi-partner: place mates around the central member M, but
-            // ORDER the mates by their own lineage anchor so each mate sits on
-            // the side its ancestry/children fall — this reduces descent-line
-            // crossings (bug #4: the old code kept partnership-insertion order,
-            // which is arbitrary). Mates with unknown lineage sort to the right.
-            if (partners.length >= 2) {
-                const blockMembers = [];
-                const partnerObjs = partners.map(pid => genMembers.find(x => x.id === pid)).filter(Boolean);
-                partnerObjs.sort((a, b) => {
-                    const ax = lineageX[a.id], bx = lineageX[b.id];
-                    if (ax == null && bx == null) return 0;
-                    if (ax == null) return 1;
-                    if (bx == null) return -1;
-                    return ax - bx;
-                });
-                // Split ~half the mates to the left of M, the rest to the right,
-                // keeping M central (matches the P1-CENTER-P2 invariant test).
-                const half = Math.floor(partnerObjs.length / 2);
-                partnerObjs.slice(0, half).forEach(p => {
-                    if (!placedInBlock.has(p.id)) { blockMembers.push(p); placedInBlock.add(p.id); }
-                });
-                blockMembers.push(m);
-                placedInBlock.add(m.id);
-                partnerObjs.slice(half).forEach(p => {
-                    if (!placedInBlock.has(p.id)) { blockMembers.push(p); placedInBlock.add(p.id); }
-                });
-                blocks.push({ members: blockMembers, anchorX: blockAnchor(blockMembers) });
-                return;
-            }
-
-            // Simple couple: order so the partner closer to the LEFT (lower lineageX) is on the left
-            const partnerObj = genMembers.find(x => x.id === partners[0]);
-            if (!partnerObj || placedInBlock.has(partnerObj.id)) return;
-            const myX = lineageX[m.id];
-            const pX = lineageX[partnerObj.id];
-            let blockMembers;
-            if (myX != null && pX != null && pX < myX) {
-                blockMembers = [partnerObj, m]; // partner on left
-            } else {
-                blockMembers = [m, partnerObj];
-            }
-            placedInBlock.add(m.id);
-            placedInBlock.add(partnerObj.id);
-            blocks.push({ members: blockMembers, anchorX: blockAnchor(blockMembers) });
-        });
-
-        // Singles: each remaining member is its own block
-        genMembers.forEach(m => {
-            if (placedInBlock.has(m.id)) return;
-            blocks.push({ members: [m], anchorX: blockAnchor([m]) });
-            placedInBlock.add(m.id);
-        });
-
-        // Step 3: Sort blocks by anchorX (stable: ties preserve insertion order)
-        blocks.sort((a, b) => {
-            if (a.anchorX === Infinity && b.anchorX === Infinity) return 0;
-            if (a.anchorX === Infinity) return 1;
-            if (b.anchorX === Infinity) return -1;
-            return a.anchorX - b.anchorX;
-        });
-
-        // Flatten blocks into ordered list
-        const ordered = [];
-        blocks.forEach(block => block.members.forEach(m => ordered.push(m)));
-        generations[gen] = ordered;
-
-        // Step 4: Assign provisional positions (sequential) and update lineageX so next gen can use it
-        const startX = MARGIN;
-        ordered.forEach((m, i) => {
-            const provisionalX = startX + i * (NODE_W + H_GAP) + NODE_W / 2;
-            // Use customX if user manually placed, else lineage if known, else provisional
-            const xToUse = (m.customX != null) ? m.customX :
-                           (lineageX[m.id] != null ? null : provisionalX); // null means defer to children-centering
-            if (xToUse != null) lineageX[m.id] = xToUse;
-            else if (lineageX[m.id] == null) lineageX[m.id] = provisionalX;
-        });
-    });
-
-    // ============ POSITION CALCULATION ============
-    // Strategy: sequential placement preserves template layouts.
-    // After sequential pass, multi-child sibling groups are centered under parents.
-    // No barycenter (avoids center compression), no aggressive packing.
     const positions = {};
-
-    // Pre-compute the unique parent-pairs that actually have children, derived
-    // from parentChildLinks (NOT from partnerships). The centering passes below
-    // iterate THIS list so that children whose parents are linked but have no
-    // registered partnership entry still get centered under their parents
-    // (bug #6 — reachable via imported JSON where a parentChildLink can exist
-    // without a matching partnership). For every normal case this is identical
-    // to iterating partnerships-with-children.
-    const parentPairs = [];
-    (function collectParentPairs() {
-        const seen = new Set();
-        familyData.parentChildLinks.forEach(l => {
-            const key = `${l.parent1}-${l.parent2}`;
-            if (seen.has(key)) return;
-            seen.add(key);
-            parentPairs.push({ partner1: l.parent1, partner2: l.parent2 });
-        });
-    })();
-
-    genKeys.forEach((gen, genIdx) => {
-        const genMembers = generations[gen];
-        const startX = MARGIN;
-        // Y is derived from the literal generation number (not the row index)
-        // so a member explicitly placed in gen 2 renders at gen 2's canonical
-        // row even if gen 1 is empty — respecting user intent and matching
-        // the gen-row labels drawn by the guide block.
-        const genY = MARGIN + (gen - 1) * (NODE_H + V_GAP) + NODE_H / 2;
-
-        // Sequential placement (predictable, template-friendly)
-        // 1. customX/Y if user manually placed (highest priority)
-        // 2. Sequential default (new members or first render)
-        genMembers.forEach((m, i) => {
-            if (m.customX != null && m.customY != null) {
-                // If a stale customY belongs to a different row than this member's
-                // current generation row (because new generations were inserted
-                // above/between), snap back to the canonical genY for the row.
-                // Tolerance = half the vertical gap.
-                const drift = Math.abs(m.customY - genY);
-                if (drift > (NODE_H + V_GAP) / 2) {
-                    m.customY = genY;
-                    positions[m.id] = { x: m.customX, y: genY };
-                } else {
-                    positions[m.id] = { x: m.customX, y: m.customY };
-                }
-            } else {
-                positions[m.id] = {
-                    x: startX + i * (NODE_W + H_GAP) + NODE_W / 2,
-                    y: genY
-                };
-            }
-        });
-    });
-
-    // ============ CENTER CHILDREN UNDER PARENTS ============
-    // Standard pedigree convention: distribute siblings evenly around parent
-    // midpoint. The stride between siblings must be ≥ the per-generation
-    // minCenterDist (density-aware), otherwise the overlap-resolution pass
-    // below will shift later siblings to the right and break symmetry.
-    const centeredChildren = new Set();
-    // Compute density factor inline (same formula as getDensityFactor below)
-    function densityFor(gen) {
-        const gm = generations[gen] || [];
-        const partnersInGen = familyData.partnerships.filter(p =>
-            gm.find(m => m.id === p.partner1) && gm.find(m => m.id === p.partner2)
-        ).length;
-        const memberFactor = Math.min(0.3, gm.length / 30);
-        const partnerFactor = Math.min(0.3, partnersInGen / 15);
-        return 1 + memberFactor + partnerFactor;
-    }
-    parentPairs.forEach(p => {
-        const pos1 = positions[p.partner1];
-        const pos2 = positions[p.partner2];
-        if (!pos1 || !pos2) return;
-        const parentCenterX = (pos1.x + pos2.x) / 2;
-        const children = familyData.parentChildLinks
-            .filter(l => l.parent1 === p.partner1 && l.parent2 === p.partner2)
-            .map(l => l.childId)
-            .filter(id => positions[id]);
-        if (children.length === 0) return;
-
-        // Single child: center under parents UNLESS the user/template has
-        // explicitly placed it (customX). Auto-layout clears customX, so a
-        // freshly laid-out only-child still centers; but once the move tool
-        // sets customX we must respect it — otherwise dragging an only-child
-        // horizontally snaps straight back under the parents (bug #1).
-        if (children.length === 1) {
-            const only = familyData.members.find(m => m.id === children[0]);
-            if (!only || only.customX == null) {
-                positions[children[0]].x = parentCenterX;
-                centeredChildren.add(children[0]);
-            }
-            // If customX is set we leave positions[child].x as-is and do NOT
-            // add it to centeredChildren, so the overlap pass treats it as a
-            // user-locked node (respects its spacing).
-            return;
+    members.forEach((m, i) => {
+        // Y is derived from the literal generation number (not the row index), so
+        // a member of generation 2 sits on row II even when generation 1 is empty.
+        const genY = MARGIN + ((Number(m.generation) || 0) - 1) * (NODE_H + V_GAP) + NODE_H / 2;
+        let y = genY;
+        if (m.customX != null && m.customY != null) {
+            // Stale customY of another row (generations were inserted): snap back
+            if (Math.abs(m.customY - genY) > (NODE_H + V_GAP) / 2) m.customY = genY;
+            y = m.customY;
         }
-        // Multi-child siblings: apply standard clinical pedigree symmetry rule
-        // ALWAYS, regardless of any pre-existing customX (which can come from
-        // sequential placement or template lock and would otherwise cause an
-        // asymmetric layout that visually drifts off the parent center line).
-        //
-        //   • odd n  → middle sibling lands exactly on the parent center line
-        //   • even n → the GAP between the two middle siblings is centered on
-        //              the parent center line (so the descent line splits them)
-        //
-        // The centroid of children equals parentCenterX for any n, which gives
-        // both rules automatically:
-        //     pos[i] = parentCenterX + (i - (n-1)/2) * stride
-        //
-        // Stride is widened to at least the density-aware minCenterDist so
-        // the later overlap pass never has to shift siblings (which would
-        // break the symmetric centroid).
-        const n = children.length;
-        const childGap = n <= 2 ? 80 : n <= 4 ? 60 : n <= 6 ? 45 : n <= 8 ? 35 : 30;
-        const childGen = familyData.members.find(m => m.id === children[0])?.generation;
-        const dFactor = childGen != null ? densityFor(childGen) : 1;
-        const minCenterDist = (NODE_W + 30) * dFactor; // matches overlap pass
-        const stride = Math.max(NODE_W + childGap, minCenterDist);
-        children.forEach((childId, i) => {
-            const offset = (i - (n - 1) / 2) * stride;
-            positions[childId].x = parentCenterX + offset;
-            centeredChildren.add(childId);
-            // We deliberately do NOT mutate child.customX here — it is the
-            // input to next layout, but the centering pass always overrides
-            // positions for siblings, so its stored value becomes a no-op.
-            // (Clearing it would interfere with group-move bookkeeping.)
-        });
+        positions[m.id] = { x: xs[i], y };
     });
 
-    // ============ FAMILY CLUSTERS (connected components) ============
-    // Two members belong to the same cluster if they're connected by a
-    // partnership or a parent-child link. Used to add extra padding between
-    // unrelated families in the same generation row, so independent pedigrees
-    // don't look like one big merged family.
-    const cluster = {}; // memberId → cluster index
-    (function computeFamilyClusters() {
-        const adj = {};
-        members.forEach(m => { adj[m.id] = new Set(); });
-        familyData.partnerships.forEach(p => {
-            if (adj[p.partner1] && adj[p.partner2]) {
-                adj[p.partner1].add(p.partner2);
-                adj[p.partner2].add(p.partner1);
-            }
-        });
-        familyData.parentChildLinks.forEach(l => {
-            [[l.parent1, l.childId], [l.parent2, l.childId]].forEach(([a, b]) => {
-                if (adj[a] && adj[b]) {
-                    adj[a].add(b);
-                    adj[b].add(a);
-                }
-            });
-        });
-        let nextCluster = 0;
-        members.forEach(m => {
-            if (cluster[m.id] != null) return;
-            const cid = nextCluster++;
-            const stack = [m.id];
-            while (stack.length) {
-                const id = stack.pop();
-                if (cluster[id] != null) continue;
-                cluster[id] = cid;
-                adj[id].forEach(n => { if (cluster[n] == null) stack.push(n); });
-            }
-        });
-    })();
-
-    // ============ DENSITY-AWARE OVERLAP RESOLUTION (per generation) ============
-    // Adaptive spacing: count nodes per X bin, increase spacing in dense regions.
-    // Sparse regions stay compact, crowded regions expand more.
-    const BASE_NODE_GAP = 30;
-    const baseCenterDist = NODE_W + BASE_NODE_GAP; // 90px default
-    // Extra buffer between members of two different family clusters in the
-    // same generation row — visually separates unrelated pedigrees.
-    const INTER_CLUSTER_PAD = NODE_W + 60; // ~120px extra beyond baseCenterDist
-
-    function getDensityFactor(gen) {
-        // If a generation has many members AND many partnerships, density is higher
-        const genMembers = generations[gen];
-        const partnersInGen = familyData.partnerships.filter(p =>
-            genMembers.find(m => m.id === p.partner1) && genMembers.find(m => m.id === p.partner2)
-        ).length;
-        // 0.0..0.5 extra factor based on density
-        const memberFactor = Math.min(0.3, genMembers.length / 30);
-        const partnerFactor = Math.min(0.3, partnersInGen / 15);
-        return 1 + memberFactor + partnerFactor; // 1.0..1.6
-    }
-
-    genKeys.forEach(gen => {
-        const genMembers = generations[gen];
-        const densityFactor = getDensityFactor(gen);
-        const minCenterDist = baseCenterDist * densityFactor;
-
-        // Sort ALL members by X (including custom-placed ones)
-        const sorted = genMembers
-            .filter(m => positions[m.id])
-            .map(m => ({ id: m.id, x: positions[m.id].x, isLocked: m.customX != null && !centeredChildren.has(m.id) }))
-            .sort((a, b) => a.x - b.x);
-
-        for (let i = 1; i < sorted.length; i++) {
-            // If both adjacent nodes have explicit user-set X (customX),
-            // respect the user's spacing intent — only enforce the basic
-            // overlap floor, not the wider inter-cluster padding.
-            const bothLocked = sorted[i - 1].isLocked && sorted[i].isLocked;
-            const sameCluster = cluster[sorted[i - 1].id] === cluster[sorted[i].id];
-            const dist = (!sameCluster && !bothLocked)
-                ? (minCenterDist + INTER_CLUSTER_PAD)
-                : minCenterDist;
-            const needed = sorted[i - 1].x + dist;
-            if (sorted[i].x < needed) {
-                const shift = needed - sorted[i].x;
-                for (let j = i; j < sorted.length; j++) {
-                    positions[sorted[j].id].x += shift;
-                    sorted[j].x += shift;
-                }
-            }
-        }
-    });
-
-    // ============ SECOND PASS: re-center sibling GROUPS after overlap shift ==========
-    // Overlap resolution (above) only ever pushes nodes to the RIGHT. That can
-    // translate a symmetric sibling group off its parents' center line, and the
-    // old second pass only re-centered SINGLE children — so multi-child groups
-    // stayed visibly off-center whenever a left neighbour bumped them right
-    // (bugs #2 and #3). Here we rigidly re-center EVERY sibling group (1 or many
-    // children) on the parent midpoint, clamped by same-generation neighbours so
-    // we never re-introduce an overlap. A rigid translate preserves the group's
-    // internal symmetric spacing computed by the centering pass.
-    //
-    // We walk generations top-down so a group's parents are already settled
-    // before we re-center their children (parent X feeds the child midpoint).
-    const secondPassMinCenterDist = NODE_W + 30; // 90px (same as base BASE_NODE_GAP)
-    genKeys.forEach(gen => {
-        parentPairs.forEach(p => {
-            const pos1 = positions[p.partner1];
-            const pos2 = positions[p.partner2];
-            if (!pos1 || !pos2) return;
-            const childIds = familyData.parentChildLinks
-                .filter(l => l.parent1 === p.partner1 && l.parent2 === p.partner2)
-                .map(l => l.childId)
-                .filter(id => positions[id] &&
-                    familyData.members.find(m => m.id === id)?.generation === gen);
-            if (childIds.length === 0) return;
-
-            // A manually placed only-child (customX) keeps its position — same
-            // rule as the centering pass, so bug #1's fix isn't undone here.
-            if (childIds.length === 1) {
-                const only = familyData.members.find(m => m.id === childIds[0]);
-                if (only && only.customX != null) return;
-            }
-
-            const groupSorted = childIds
-                .map(id => ({ id, x: positions[id].x }))
-                .sort((a, b) => a.x - b.x);
-            const groupSet = new Set(childIds);
-            const centroid = groupSorted.reduce((s, c) => s + c.x, 0) / groupSorted.length;
-            const desiredCentroid = (pos1.x + pos2.x) / 2;
-            const leftX = groupSorted[0].x;
-            const rightX = groupSorted[groupSorted.length - 1].x;
-
-            // Same-generation neighbours that are NOT part of this group.
-            const others = familyData.members
-                .filter(m => m.generation === gen && !groupSet.has(m.id) && positions[m.id])
-                .map(m => positions[m.id].x)
-                .sort((a, b) => a - b);
-            const leftNbr = others.filter(x => x < leftX).pop();
-            const rightNbr = others.find(x => x > rightX);
-
-            // Clamp the rigid shift so the group's outer edges keep min spacing
-            // to their neighbours (lo = min shift to clear left, hi = max shift
-            // before hitting right). If the two clamps cross, there is no room
-            // to move without an overlap, so leave the group where it is.
-            const lo = (leftNbr != null) ? (leftNbr + secondPassMinCenterDist) - leftX : -Infinity;
-            const hi = (rightNbr != null) ? (rightNbr - secondPassMinCenterDist) - rightX : Infinity;
-            if (lo > hi) return;
-            let shift = desiredCentroid - centroid;
-            shift = Math.max(lo, Math.min(hi, shift));
-            if (Math.abs(shift) < 0.01) return;
-            childIds.forEach(id => { positions[id].x += shift; });
-        });
-    });
-
-    // Normalize: only shift if nodes are truly outside the safe left/top edge
-    // Use a small safe edge (NODE_R + some padding), NOT the full MARGIN
-    const safeEdge = NODE_R + 40; // just enough so shapes aren't clipped
-    // Reserve extra top space when a pedigree title is set
-    const topReserve = (familyData.title && familyData.title.trim()) ? 50 : 0;
-    const safeTop = safeEdge + topReserve;
-    let minX = Infinity, minY = Infinity;
-    Object.values(positions).forEach(pos => {
-        minX = Math.min(minX, pos.x);
-        minY = Math.min(minY, pos.y);
-    });
-    if (minX < safeEdge) {
-        const shiftX = safeEdge - minX;
-        Object.values(positions).forEach(pos => pos.x += shiftX);
-        // Do NOT modify member.customX — positions are recalculated each render
-    }
-    if (minY < safeTop) {
-        const shiftY = safeTop - minY;
-        Object.values(positions).forEach(pos => pos.y += shiftY);
-    }
-
-    // Calculate total dimensions from actual occupied bounds
-    let totalWidth = 0, totalHeight = 0;
-    Object.values(positions).forEach(pos => {
-        totalWidth = Math.max(totalWidth, pos.x + NODE_R + 60);
-        totalHeight = Math.max(totalHeight, pos.y + NODE_R + 60);
-    });
+    // Normalize: only shift if nodes are outside the safe left/top edge. Extra top
+    // space is reserved when a pedigree title is set. customX is never modified.
+    const safeEdge = NODE_R + 40;
+    const safeTop = safeEdge + ((familyData.title && familyData.title.trim()) ? 50 : 0);
+    const all = Object.values(positions);
+    const shiftX = Math.max(0, safeEdge - Math.min(...all.map(p => p.x)));
+    const shiftY = Math.max(0, safeTop - Math.min(...all.map(p => p.y)));
+    all.forEach(p => { p.x += shiftX; p.y += shiftY; });
 
     return {
-        positions,
-        width: totalWidth,
-        height: totalHeight
+        positions, shiftX, shiftY,
+        width: Math.max(...all.map(p => p.x)) + NODE_R + 60,
+        height: Math.max(...all.map(p => p.y)) + NODE_R + 60
     };
+}
+
+// Channels for all connectors, so that lines of different families never share a
+// track. Returns a Map: partnership -> {
+//   kind    'line' (partners side by side) | 'over' (U-line above other symbols)
+//           | 'step' (partners on different rows)
+//   y       lane of the 'over'/'step' line;   ax, bx   its X at partner 1 / 2
+//   dropX   X of the descent line;            sibY     lane of the sibship line
+//   children, attach   child ids and the X where each one meets the sibship line }
+function routeConnectors(positions) {
+    const NODE_R = 25;
+    const byId = new Map(familyData.members.map(m => [m.id, m]));
+    const genOf = m => Number(m.generation) || 0;
+    const rows = {}; // generation -> { nodes, top, bottom }
+    familyData.members.forEach(m => {
+        const p = positions[m.id];
+        if (!p) return;
+        const r = rows[genOf(m)] || (rows[genOf(m)] = { nodes: [], top: Infinity, bottom: -Infinity });
+        r.nodes.push({ id: m.id, x: p.x, y: p.y });
+        r.top = Math.min(r.top, p.y);
+        r.bottom = Math.max(r.bottom, p.y);
+    });
+    const gens = Object.keys(rows).map(Number).sort((a, b) => a - b);
+    const childrenOf = new Map();
+    familyData.parentChildLinks.forEach(l => {
+        const key = Math.min(l.parent1, l.parent2) + '-' + Math.max(l.parent1, l.parent2);
+        if (!childrenOf.has(key)) childrenOf.set(key, []);
+        const list = childrenOf.get(key);
+        if (positions[l.childId] && !list.includes(l.childId)) list.push(l.childId);
+    });
+
+    // ---- classify partnerships ----
+    const routes = new Map();
+    const exits = new Map(); // member id -> top exits of 'over'/'step' lines
+    const addExit = (route, id, prop, toX) => {
+        if (!exits.has(id)) exits.set(id, []);
+        exits.get(id).push({ route, prop, dx: toX - positions[id].x });
+    };
+    const drawn = new Set(), stepSides = new Set(); // stepSides: symbol sides already used by a 'step' line
+    familyData.partnerships.forEach(p => {
+        const pos1 = positions[p.partner1], pos2 = positions[p.partner2];
+        const m1 = byId.get(p.partner1), m2 = byId.get(p.partner2);
+        if (!pos1 || !pos2 || !m1 || !m2) return;
+        const lo = Math.min(pos1.x, pos2.x), hi = Math.max(pos1.x, pos2.x), lineY = (pos1.y + pos2.y) / 2;
+        const key = Math.min(p.partner1, p.partner2) + '-' + Math.max(p.partner1, p.partner2);
+        const route = { p, kind: 'line', children: drawn.has(key) ? [] : (childrenOf.get(key) || []), midX: (lo + hi) / 2 };
+        drawn.add(key);
+        route.gen = Math.max(genOf(m1), genOf(m2)); // row the line belongs to
+        if (genOf(m1) !== genOf(m2)) {
+            route.kind = 'step';
+            const [up, low] = genOf(m1) < genOf(m2) ? [m1, m2] : [m2, m1];
+            const pu = positions[up.id], pl = positions[low.id];
+            // Leave the upper partner sideways, unless marriage lines occupy both sides
+            const taken = s => stepSides.has(up.id + ':' + s) || familyData.partnerships.some(q => {
+                if (q === p || (q.partner1 !== up.id && q.partner2 !== up.id)) return false;
+                const o = byId.get(q.partner1 === up.id ? q.partner2 : q.partner1);
+                return o && genOf(o) === genOf(up) && positions[o.id] && (positions[o.id].x - pu.x) * s > 0;
+            });
+            const side = pl.x >= pu.x ? 1 : -1;
+            const s = !taken(side) ? side : !taken(-side) ? -side : 0;
+            stepSides.add(up.id + ':' + s);
+            const upX = pu.x + (s ? s * (NODE_R + 14) : side * 12);
+            route.upper = { id: up.id, side: s, x: upX, y: pu.y + (s ? 0 : NODE_R) };
+            route[up === m1 ? 'ax' : 'bx'] = upX;
+            addExit(route, low.id, low === m1 ? 'ax' : 'bx', upX);
+        } else if (rows[genOf(m1)].nodes.some(o => o.id !== m1.id && o.id !== m2.id &&
+                o.x + NODE_R > lo + 4 && o.x - NODE_R < hi - 4 && Math.abs(o.y - lineY) < NODE_R + 6)) {
+            route.kind = 'over';
+            addExit(route, p.partner1, 'ax', pos2.x);
+            addExit(route, p.partner2, 'bx', pos1.x);
+        }
+        routes.set(p, route);
+    });
+    // Several lines leaving one symbol on the same side fan out; the longest is innermost
+    exits.forEach((list, id) => [-1, 1].forEach(dir => {
+        const side = list.filter(e => (e.dx >= 0 ? 1 : -1) === dir).sort((a, b) => Math.abs(b.dx) - Math.abs(a.dx));
+        const slots = side.reduce((s, e) => s + (e.route.p.consanguinity ? 2 : 1), 0);
+        let at = slots === 1 ? 11 : 5;
+        const step = Math.min(6, 16 / Math.max(1, slots - 1));
+        side.forEach(e => {
+            if (e.route.p.consanguinity) at += step; // the second line runs one slot further in
+            e.route[e.prop] = positions[id].x + dir * at;
+            at += step;
+        });
+    }));
+
+    // ---- X channel of every descent line ----
+    const list = [...routes.values()];
+    const bandOf = {}; // generation -> nets routed in the gap above that row
+    const addNet = (gen, tops, bottoms, assign, height) => {
+        const xs = tops.concat(bottoms);
+        (bandOf[gen] = bandOf[gen] || []).push({ tops, bottoms, lo: Math.min(...xs), hi: Math.max(...xs), assign, height });
+    };
+    list.forEach(rt => {
+        if (!rt.children.length) return;
+        const kids = rt.children.map(id => ({ id, ...positions[id] }));
+        rt.childGen = Math.min(...rt.children.map(id => genOf(byId.get(id))));
+        const twin = id => {
+            const m = byId.get(id);
+            return m.twinType && m.twinType !== 'none' && rt.children.includes(m.twinPartnerId) ? m.twinPartnerId : null;
+        };
+        // Same pairing as in the drawing: with triplets only two of them share a V
+        const paired = new Map();
+        rt.children.forEach(id => {
+            const t = twin(id);
+            if (t != null && t !== id && !paired.has(id) && !paired.has(t)) { paired.set(id, t); paired.set(t, id); }
+        });
+        rt.attach = kids.map(k => paired.has(k.id) ? (k.x + positions[paired.get(k.id)].x) / 2 : k.x);
+    });
+    const usedDrops = [];
+    list.forEach(rt => {
+        if (!rt.children.length) return;
+        const over = rt.kind !== 'line';
+        const pa = positions[rt.p.partner1].x, pb = positions[rt.p.partner2].x;
+        const ends = over ? [rt.ax, rt.bx] : [pa, pb];
+        const pad = over ? 0 : NODE_R + 3;
+        // The lane of a 'step' may be short: it is extended sideways to a free channel
+        const reach = rt.kind === 'step' ? 2 * NODE_R + 50 : 0;
+        const lo = Math.min(...ends) + pad - reach, hi = Math.max(...ends) - pad + reach;
+        if (over) rt.midX = (rt.ax + rt.bx) / 2;
+        const crossed = gens.filter(g => (over ? g >= rt.gen : g > rt.gen) && g < rt.childGen);
+        const foreign = list.filter(o => o !== rt && o.children.length && o.childGen === rt.childGen);
+        const straight = Math.min(...rt.attach) === Math.max(...rt.attach) ? rt.attach[0] : null;
+        let best = rt.midX, bestScore = Infinity;
+        const tryX = v => {
+            if (v !== rt.midX && (v < lo || v > hi)) return;
+            let score = Math.abs(v - rt.midX);
+            if (straight != null && score <= 16 && v === straight) score = -1;
+            crossed.forEach(g => rows[g].nodes.forEach(o => { if (Math.abs(o.x - v) < NODE_R + 6) score += 5000; }));
+            usedDrops.forEach(u => { if (u.gen === rt.gen && Math.abs(u.x - v) < 6) score += 300; });
+            foreign.forEach(o => o.attach.forEach(a => { if (Math.abs(a - v) < 6) score += 25; }));
+            if (score < bestScore) { bestScore = score; best = v; }
+        };
+        tryX(rt.midX);
+        if (straight != null) tryX(straight);
+        for (let d = 4; d <= hi - lo && bestScore > d; d += 4) { tryX(rt.midX - d); tryX(rt.midX + d); }
+        rt.dropX = best;
+        usedDrops.push({ gen: rt.gen, x: best });
+    });
+
+    // ---- Y lanes: collect the nets of every gap between two rows ----
+    list.forEach(rt => {
+        const drop = rt.children.length ? [rt.dropX] : [];
+        const setY = y => { rt.y = y; };
+        if (rt.kind === 'over') addNet(rt.gen, [], [rt.ax, rt.bx, ...drop], setY, rt.p.consanguinity ? 1.6 : 1);
+        if (rt.kind === 'step') {
+            const lowX = rt.upper.x === rt.ax ? rt.bx : rt.ax;
+            addNet(rt.gen, [rt.upper.x], [lowX, ...drop], setY, rt.p.consanguinity ? 1.6 : 1);
+        }
+        if (rt.children.length) addNet(rt.childGen, [rt.dropX], [...new Set(rt.attach)], y => { rt.sibY = y; }, 1);
+    });
+    const CLASH = 5;
+    const spanHit = (xs, t) => {
+        let c = 0;
+        for (const v of xs) if (v > t.lo - CLASH && v < t.hi + CLASH) c += 1;
+        return c;
+    };
+    // Cost of drawing the bar of s above the bar of t
+    const above = (s, t) => {
+        let c = spanHit(s.bottoms, t) + spanHit(t.tops, s);
+        for (const v of s.bottoms) for (const w of t.tops) if (Math.abs(v - w) < CLASH) c += 50;
+        return c;
+    };
+    Object.keys(bandOf).forEach(gen => {
+        const band = bandOf[gen];
+        const k = band.length;
+        const touches = (s, t) => s.lo < t.hi + 16 && t.lo < s.hi + 16;
+        band.sort((s, t) => (s.hi - s.lo) - (t.hi - t.lo) || s.lo - t.lo);
+        // order: bottom -> top, improved by re-inserting nets at their cheapest place
+        const order = [];
+        const insert = net => {
+            let c = 0, bestC = 0, at = 0;
+            for (let i = 0; i < order.length; i++) {
+                if (touches(net, order[i])) c += above(net, order[i]) - above(order[i], net);
+                if (c < bestC) { bestC = c; at = i + 1; }
+            }
+            order.splice(at, 0, net);
+            return at;
+        };
+        band.forEach(insert);
+        for (let pass = 0, changed = true; changed && pass < 6; pass++) {
+            changed = false;
+            for (const net of band) {
+                const i = order.indexOf(net);
+                order.splice(i, 1);
+                if (insert(net) !== i) changed = true;
+            }
+        }
+        let top = 0;
+        order.forEach((net, i) => {
+            net.level = 0;
+            for (let j = 0; j < i; j++) if (touches(net, order[j])) net.level = Math.max(net.level, order[j].level + order[j].height);
+            top = Math.max(top, net.level + net.height - 1);
+        });
+        // Lowest lane at the usual height; the others stack up as far as the labels above allow
+        const base = rows[gen].top - NODE_R - 20;
+        const prev = gens[gens.indexOf(Number(gen)) - 1];
+        const ceiling = prev != null ? rows[prev].bottom + 82 : (familyData.title && familyData.title.trim() ? 48 : 12);
+        const pitch = Math.max(4.2, Math.min(14, (base - ceiling) / Math.max(1, top)));
+        for (let i = 0; i < k; i++) band[i].assign(base - band[i].level * pitch);
+        list.forEach(rt => { if (rt.kind !== 'line' && rt.gen === Number(gen)) rt.gap = Math.min(6, pitch * 0.6); });
+    });
+    return routes;
 }
 
 // No-op stub — layout memory removed (was causing stale position issues)
@@ -5132,6 +5550,7 @@ function renderPedigree() {
     svg.setAttribute('viewBox', `0 0 ${vbW} ${vbH}`);
 
     let svgContent = '';
+    const tagRel = (from, p) => { svgContent = svgContent.slice(0, from) + svgContent.slice(from).replace(/<line /g, `<line data-rel="${p.partner1}-${p.partner2}" `); };
     const NODE_R = 25;
     const allDiseases = [...familyData.diseases];
 
@@ -5208,78 +5627,9 @@ function renderPedigree() {
         }
     }
 
-    // ===== SMART LINE ROUTING =====
-    // Detect if a horizontal partnership line would pass through any other node
-    // and if so, route it as a curve above (or below) the obstructing nodes.
-    function findIntermediateNodes(p1, p2, lineY, excludeIds) {
-        // Find all other members whose shape intersects the horizontal segment from p1.x to p2.x at lineY
-        const minX = Math.min(p1.x, p2.x);
-        const maxX = Math.max(p1.x, p2.x);
-        const obstacles = [];
-        familyData.members.forEach(m => {
-            if (excludeIds.includes(m.id)) return;
-            const mp = positions[m.id];
-            if (!mp) return;
-            // Check if member is within horizontal range AND vertical range close to lineY
-            const horizontalIntersect = mp.x + NODE_R > minX + 4 && mp.x - NODE_R < maxX - 4;
-            const verticalIntersect = Math.abs(mp.y - lineY) < NODE_R + 6;
-            if (horizontalIntersect && verticalIntersect) obstacles.push(mp);
-        });
-        return obstacles;
-    }
-
-    // Track which partnerships are top-routed so parent-child drops align correctly
-    // Map: "partner1-partner2" → { topRouted: true, routingY }
-    const partnershipRoutingMap = {};
-    function partnershipKey(p) { return `${p.partner1}-${p.partner2}`; }
-
-    // ============ MULTI-LEVEL LANE ASSIGNMENT ============
-    // Pre-pass: collect all top-routed partnerships and assign them to non-overlapping
-    // horizontal "lanes" (different Y levels) so they don't visually stack on each other.
-    const topRoutedJobs = []; // { p, pos1, pos2, m1, m2, baseRoutingY, minX, maxX }
-    familyData.partnerships.forEach(p => {
-        const pos1 = positions[p.partner1];
-        const pos2 = positions[p.partner2];
-        if (!pos1 || !pos2) return;
-        const m1 = familyData.members.find(m => m.id === p.partner1);
-        const m2 = familyData.members.find(m => m.id === p.partner2);
-        if (!m1 || !m2) return;
-        const lineY = (pos1.y + pos2.y) / 2;
-        const obstacles = findIntermediateNodes(pos1, pos2, lineY, [p.partner1, p.partner2]);
-        if (obstacles.length === 0) return; // not top-routed
-        const minObstacleY = Math.min(pos1.y, pos2.y, ...obstacles.map(o => o.y));
-        const baseRoutingY = minObstacleY - NODE_R - 35;
-        const minX = Math.min(pos1.x, pos2.x);
-        const maxX = Math.max(pos1.x, pos2.x);
-        topRoutedJobs.push({ p, pos1, pos2, m1, m2, baseRoutingY, minX, maxX });
-    });
-
-    // Greedy lane assignment: sort by minX, assign lowest available lane
-    // Each lane stores [minX, maxX] of partnerships in it
-    topRoutedJobs.sort((a, b) => a.minX - b.minX);
-    const lanes = []; // lanes[i] = array of {minX, maxX} occupants
-    const LANE_HEIGHT = 22; // pixels between stacked routes
-    topRoutedJobs.forEach(job => {
-        // Find first lane that has no horizontal overlap with this job
-        let chosenLane = -1;
-        for (let i = 0; i < lanes.length; i++) {
-            const conflicts = lanes[i].some(occ => !(job.maxX < occ.minX - 8 || job.minX > occ.maxX + 8));
-            if (!conflicts) { chosenLane = i; break; }
-        }
-        if (chosenLane < 0) {
-            chosenLane = lanes.length;
-            lanes.push([]);
-        }
-        lanes[chosenLane].push({ minX: job.minX, maxX: job.maxX });
-        // Store assigned lane on job (higher lane = higher position = smaller Y)
-        job.assignedRoutingY = job.baseRoutingY - chosenLane * LANE_HEIGHT;
-    });
-
-    // Build quick lookup: partnership key → assigned routingY
-    const assignedRoutingY = {};
-    topRoutedJobs.forEach(job => {
-        assignedRoutingY[partnershipKey(job.p)] = job.assignedRoutingY;
-    });
+    // Lanes and channels for every connector (see routeConnectors)
+    const routes = routeConnectors(positions);
+    layout.routes = routes; // hit-testing of re-routed marriage lines
 
     // Draw partnership lines (from shape edges, not centers)
     familyData.partnerships.forEach(p => {
@@ -5290,15 +5640,14 @@ function renderPedigree() {
         const m2 = familyData.members.find(m => m.id === p.partner2);
         if (!m1 || !m2) return;
 
+        const relFrom = svgContent.length;
         // Anchor points at shape edges
         const a1 = getEdgeAnchor(m1, pos1, pos2.x, pos2.y);
         const a2 = getEdgeAnchor(m2, pos2, pos1.x, pos1.y);
         const lineY = (a1.y + a2.y) / 2;
 
-        // Smart routing: check if any other node would be in the way
-        const obstacles = findIntermediateNodes(pos1, pos2, lineY, [p.partner1, p.partner2]);
-
-        if (obstacles.length === 0) {
+        const route = routes.get(p);
+        if (route.kind === 'line') {
             // === Normal: horizontal partnership line ===
             // Defensive: if partners have different Y (e.g. during drag), use orthogonal segments
             // so line ALWAYS stays attached to nodes regardless of Y mismatch
@@ -5337,51 +5686,43 @@ function renderPedigree() {
                 }
             }
         } else {
-            // === Smart Top-Orthogonal Routing for distant relationships ===
-            // Use lane-assigned routing Y if available (multi-level lanes prevent overlap)
-            const minObstacleY = Math.min(pos1.y, pos2.y, ...obstacles.map(o => o.y));
-            const baseRoutingY = minObstacleY - NODE_R - 35;
-            const routingY = assignedRoutingY[partnershipKey(p)] != null
-                ? assignedRoutingY[partnershipKey(p)]
-                : baseRoutingY;
-            // Midpoint x = exact center of two partners
-            const midX = (pos1.x + pos2.x) / 2;
-
-            // Directional top-edge anchor: shift exit point toward the partner direction
-            // so it doesn't overlap the central parent-child line of this node
-            const TOP_EXIT_OFFSET = 10;
-            // For partner 1: exit toward partner 2's direction
-            const dir1 = pos2.x > pos1.x ? 1 : -1;
-            // For partner 2: exit toward partner 1's direction
-            const dir2 = pos1.x > pos2.x ? 1 : -1;
-            const a1Top = topEdgeAnchor(m1, pos1, dir1 * TOP_EXIT_OFFSET);
-            const a2Top = topEdgeAnchor(m2, pos2, dir2 * TOP_EXIT_OFFSET);
-
-            // Orthogonal U-shape: vertical up from a1, horizontal at routingY, vertical down to a2
-            svgContent += `<line x1="${a1Top.x}" y1="${a1Top.y}" x2="${a1Top.x}" y2="${routingY}" stroke="#333" stroke-width="1.5" />`;
-            svgContent += `<line x1="${a1Top.x}" y1="${routingY}" x2="${a2Top.x}" y2="${routingY}" stroke="#333" stroke-width="1.5" />`;
-            svgContent += `<line x1="${a2Top.x}" y1="${routingY}" x2="${a2Top.x}" y2="${a2Top.y}" stroke="#333" stroke-width="1.5" />`;
-
-            if (p.consanguinity) {
-                // Second parallel set with additional outward offset
-                const gap = 6;
-                const c1x = a1Top.x - dir1 * gap;
-                const c2x = a2Top.x - dir2 * gap;
-                const c1Top = topEdgeAnchor(m1, pos1, (dir1 * TOP_EXIT_OFFSET) - dir1 * gap);
-                const c2Top = topEdgeAnchor(m2, pos2, (dir2 * TOP_EXIT_OFFSET) - dir2 * gap);
-                svgContent += `<line x1="${c1Top.x}" y1="${c1Top.y}" x2="${c1Top.x}" y2="${routingY - gap}" stroke="#333" stroke-width="1.5" />`;
-                svgContent += `<line x1="${c1Top.x}" y1="${routingY - gap}" x2="${c2Top.x}" y2="${routingY - gap}" stroke="#333" stroke-width="1.5" />`;
-                svgContent += `<line x1="${c2Top.x}" y1="${routingY - gap}" x2="${c2Top.x}" y2="${c2Top.y}" stroke="#333" stroke-width="1.5" />`;
+            // === Routed partnership line: 'over' (U-shape above other symbols) or
+            // 'step' (partners on different rows) ===
+            const routingY = route.y;
+            const midX = (route.ax + route.bx) / 2;
+            const seg = (x1, y1, x2, y2) => {
+                svgContent += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#333" stroke-width="1.5" />`;
+            };
+            // `inset` moves the line towards the partners' centres (consanguinity double line)
+            const drawRoute = (inset, y) => {
+                const ends = [[m1, pos1, route.ax, route.bx], [m2, pos2, route.bx, route.ax]].map(([m, pos, x, other]) => {
+                    const upper = route.upper && route.upper.id === m.id ? route.upper : null;
+                    if (upper) {
+                        const side = upper.side || (x < pos.x ? -1 : 1);
+                        const x2 = x - side * inset;
+                        if (upper.side) seg(pos.x + side * NODE_R, upper.y + inset, x2, upper.y + inset);
+                        seg(x2, upper.side ? upper.y + inset : upper.y, x2, y);
+                        return x2;
+                    }
+                    const a = topEdgeAnchor(m, pos, x - pos.x - Math.sign(x - pos.x) * inset);
+                    seg(a.x, a.y, a.x, y);
+                    return a.x;
+                });
+                seg(ends[0], y, ends[1], y);
+            };
+            drawRoute(0, routingY);
+            if (route.dropX != null) { // descent line beside a short lane: extend the lane to it
+                const end = Math.max(Math.min(route.ax, route.bx), Math.min(Math.max(route.ax, route.bx), route.dropX));
+                if (end !== route.dropX) seg(end, routingY, route.dropX, routingY);
             }
+            if (p.consanguinity) drawRoute(route.gap, routingY - route.gap);
             if (p.divorced) {
                 const slashH = 14, slashGap = 5;
                 svgContent += `<line x1="${midX - slashGap - 3}" y1="${routingY + slashH/2}" x2="${midX - slashGap + 5}" y2="${routingY - slashH/2}" stroke="#333" stroke-width="2" />`;
                 svgContent += `<line x1="${midX + slashGap - 3}" y1="${routingY + slashH/2}" x2="${midX + slashGap + 5}" y2="${routingY - slashH/2}" stroke="#333" stroke-width="2" />`;
             }
-
-            // Record routing info for parent-child rendering and connect dots
-            partnershipRoutingMap[partnershipKey(p)] = { topRouted: true, routingY, midX };
         }
+        tagRel(relFrom, p);
     });
 
     // Draw parent-child lines (orthogonal segments only)
@@ -5390,31 +5731,17 @@ function renderPedigree() {
         const pos2 = positions[p.partner2];
         if (!pos1 || !pos2) return;
 
-        const children = familyData.parentChildLinks
-            .filter(l => l.parent1 === p.partner1 && l.parent2 === p.partner2)
-            .map(l => l.childId)
-            .filter(id => positions[id]);
+        const route = routes.get(p);
+        if (!route || route.children.length === 0) return;
+        const children = route.children;
 
-        if (children.length === 0) return;
-
-        const midX = (pos1.x + pos2.x) / 2;
+        const relFrom = svgContent.length;
+        const midX = route.dropX;      // descent line (partnership midpoint, or the nearest free channel)
+        const sibshipY = route.sibY;   // lane of this family's sibship line
         const lineY = (pos1.y + pos2.y) / 2; // partnership line Y
         const consanGap = p.consanguinity ? 3 : 0;
-
-        // Sibship line Y: place it just above children (20px above child top)
-        const childPositions = children.map(id => positions[id]);
-        const minChildY = Math.min(...childPositions.map(p => p.y));
-        const sibshipY = minChildY - NODE_R - 20;
-
-        // If partnership is top-routed, drop from the top routing line midpoint instead
-        const routing = partnershipRoutingMap[partnershipKey(p)];
-        if (routing && routing.topRouted) {
-            // Drop straight down from (midX, routingY) all the way past the partners to sibshipY
-            svgContent += `<line x1="${midX}" y1="${routing.routingY}" x2="${midX}" y2="${sibshipY}" stroke="#333" stroke-width="1.5" />`;
-        } else {
-            // Normal: vertical line from partnership midpoint down to sibship level
-            svgContent += `<line x1="${midX}" y1="${lineY + consanGap}" x2="${midX}" y2="${sibshipY}" stroke="#333" stroke-width="1.5" />`;
-        }
+        const dropY = route.kind === 'line' ? lineY + consanGap : route.y;
+        svgContent += `<line x1="${midX}" y1="${dropY}" x2="${midX}" y2="${sibshipY}" stroke="#333" stroke-width="1.5" />`;
 
         // Identify twin pairs whose BOTH partners are children of this couple.
         // Twins share a single junction off the sibship line and split as a V
@@ -5485,9 +5812,9 @@ function renderPedigree() {
                     const p1 = positions[grp.ids[0]];
                     const p2 = positions[grp.ids[1]];
                     const junctionX = (p1.x + p2.x) / 2;
-                    // Junction sits ~30% of the way down from sibship to child top
+                    // Junction just above the twins, below every lane of other families
                     const childTopY = Math.min(p1.y, p2.y) - NODE_R;
-                    const junctionY = sibshipY + (childTopY - sibshipY) * 0.35;
+                    const junctionY = Math.max(sibshipY + (childTopY - sibshipY) * 0.35, childTopY - 13);
                     // Single shared trunk from sibship line down to junction
                     svgContent += `<line x1="${junctionX}" y1="${sibshipY}" x2="${junctionX}" y2="${junctionY}" stroke="#333" stroke-width="1.5" />`;
                     // V-split to each twin top
@@ -5504,6 +5831,7 @@ function renderPedigree() {
                 }
             });
         }
+        tagRel(relFrom, p);
     });
 
     // Fallback: twins not handled above (e.g., no parent-child link recorded
@@ -5828,14 +6156,12 @@ function renderPedigree() {
             const pos1 = positions[p.partner1];
             const pos2 = positions[p.partner2];
             if (!pos1 || !pos2) return;
-            const midX = (pos1.x + pos2.x) / 2;
-            const midY = (pos1.y + pos2.y) / 2;
-            // For top-routed partnerships, place green dot just below the routing line
+            const route = routes.get(p);
+            if (!route) return;
+            const midX = route.dropX != null ? route.dropX : route.kind === 'line' ? route.midX : (route.ax + route.bx) / 2;
+            // For routed partnerships, place green dot just below the routing line
             // so it visually emerges from the connection's midpoint
-            const routing = partnershipRoutingMap[`${p.partner1}-${p.partner2}`];
-            const dropY = routing && routing.topRouted
-                ? routing.routingY + 14  // just below the top horizontal line
-                : midY + 70;
+            const dropY = route.kind === 'line' ? (pos1.y + pos2.y) / 2 + 70 : route.y;
             coupleMidpoints.push({ x: midX, y: dropY, partner1: p.partner1, partner2: p.partner2 });
             // Green dot at couple drop point
             svgContent += `<circle cx="${midX}" cy="${dropY}" r="7" fill="#27ae60" stroke="white" stroke-width="2" opacity="0.9"/>`;
@@ -6582,7 +6908,7 @@ let placeMode = null;
 let toolMode = null; // 'place', 'connect', 'move'
 let connectStart = null; // { type: 'member', id } or { type: 'couple', data: {partner1, partner2, x, y} }
 let movingMemberId = null;
-let moveStartPos = null;
+let moveOffsetX = 0; // stored customX minus drawn X of the grabbed member
 // Event target: canvasContainer directly (no overlay needed)
 const canvasContainer = document.getElementById('canvasContainer');
 const connectPreview = document.getElementById('connectPreview');
@@ -6743,6 +7069,18 @@ function findTargetAtPos(pos) {
     const m = findMemberAtPos(pos);
     if (m) return { type: 'member', data: m };
     return null;
+}
+
+// The canvas shows customX/customY plus the edge shift of computeLayout(). Before a
+// click or drag writes canvas coordinates into customX, bring all members into the
+// coordinates that are on screen; otherwise the new position is shifted twice.
+function syncCustomPositions() {
+    if (!lastLayout) return;
+    familyData.members.forEach(m => {
+        if (m.customX == null) return;
+        m.customX += lastLayout.shiftX;
+    });
+    renderPedigree();
 }
 
 function guessGenerationFromY(y) {
@@ -6920,6 +7258,7 @@ function placeMember(pos) {
             case 'abort': sex = 'unknown'; abort = true; break;
         }
         saveState();
+        syncCustomPositions();
         addMemberDirect('', sex, gen, null, affected, carrier, false, false, [], 'none', null, '', abort, pos.x, snapY);
         updateUI(); renderPedigree();
         return;
@@ -6936,12 +7275,13 @@ function placeMember(pos) {
         case 'abort': sex = 'unknown'; abort = true; break;
     }
     saveState();
+    syncCustomPositions();
     // Renormalize if the click implied a generation above 1
     const wasShifted = gen < 1;
     const shiftAmount = wasShifted ? (1 - gen) : 0;
     gen = normalizeGenerationsBelowOne(gen);
     if (wasShifted) snapY = null; // let layout recompute Y for the freshly inserted top row
-    addMemberDirect('', sex, gen, null, affected, carrier, false, false, [], 'none', null, '', abort, pos.x, snapY);
+    addMemberDirect('', sex, gen, null, affected, carrier, false, false, [], 'none', null, '', abort, pos.x, snapY == null ? null : snapY - (lastLayout ? lastLayout.shiftY : 0));
     updateUI(); renderPedigree();
     if (wasShifted && typeof showToast === 'function') {
         const msg = t('toast.shiftedDown') || `Tüm nesiller ${shiftAmount} aşağı kaydırıldı`;
@@ -7069,7 +7409,7 @@ canvasContainer.addEventListener('mousedown', (e) => {
     }
     if (toolMode === 'move') {
         const m = findMemberAtPos(pos);
-        if (m) { saveState(); movingMemberId = m.id; canvasContainer.classList.add('dragging'); }
+        if (m) { saveState(); syncCustomPositions(); movingMemberId = m.id; moveOffsetX = m.customX == null ? 0 : m.customX - lastLayout.positions[m.id].x; canvasContainer.classList.add('dragging'); }
     }
 });
 
@@ -7099,8 +7439,8 @@ canvasContainer.addEventListener('mousemove', (e) => {
             // Live Y-snap during drag: keeps node aligned to generation row
             // Prevents partner/child lines from "floating" or disconnecting
             const { gen, snapY } = guessGenerationFromY(pos.y);
-            m.customX = pos.x;
-            m.customY = snapY;
+            m.customX = pos.x + moveOffsetX;
+            m.customY = snapY - lastLayout.shiftY;
             m.generation = Math.max(1, gen); // move tool clamps; use place/form to insert above
             renderPedigree();
         }
@@ -7117,7 +7457,7 @@ canvasContainer.addEventListener('mouseup', (e) => {
         if (m) {
             const { gen, snapY } = guessGenerationFromY(m.customY != null ? m.customY : pos.y);
             m.generation = Math.max(1, gen); // move tool clamps; use place/form to insert above
-            m.customY = snapY;
+            m.customY = snapY - lastLayout.shiftY;
             renderPedigree();
         }
         movingMemberId = null;
@@ -7144,7 +7484,7 @@ canvasContainer.addEventListener('touchstart', (e) => {
     }
     if (toolMode === 'move') {
         const m = findMemberAtPos(pos);
-        if (m) { saveState(); movingMemberId = m.id; canvasContainer.classList.add('dragging'); }
+        if (m) { saveState(); syncCustomPositions(); movingMemberId = m.id; moveOffsetX = m.customX == null ? 0 : m.customX - lastLayout.positions[m.id].x; canvasContainer.classList.add('dragging'); }
     }
 }, { passive: false });
 
@@ -7170,8 +7510,8 @@ canvasContainer.addEventListener('touchmove', (e) => {
         const m = familyData.members.find(m => m.id === movingMemberId);
         if (m) {
             const { gen, snapY } = guessGenerationFromY(pos.y);
-            m.customX = pos.x;
-            m.customY = snapY;
+            m.customX = pos.x + moveOffsetX;
+            m.customY = snapY - lastLayout.shiftY;
             m.generation = Math.max(1, gen); // move tool clamps; use place/form to insert above
             renderPedigree();
         }
@@ -7188,7 +7528,7 @@ canvasContainer.addEventListener('touchend', (e) => {
         if (m) {
             const { gen, snapY } = guessGenerationFromY(m.customY != null ? m.customY : pos.y);
             m.generation = Math.max(1, gen); // move tool clamps; use place/form to insert above
-            m.customY = snapY;
+            m.customY = snapY - lastLayout.shiftY;
             renderPedigree();
         }
         movingMemberId = null;
@@ -7772,8 +8112,12 @@ function findConnectionAtPos(pos) {
     familyData.partnerships.forEach((p, idx) => {
         const a = P[p.partner1], b = P[p.partner2];
         if (!a || !b) return;
-        const ly = (a.y + b.y) / 2;
-        const x1 = Math.min(a.x, b.x) + NODE_R, x2 = Math.max(a.x, b.x) - NODE_R;
+        const route = lastLayout.routes && lastLayout.routes.get(p);
+        const over = route && route.kind !== 'line';
+        const ly = over ? route.y : (a.y + b.y) / 2;
+        const ends = over ? [route.ax, route.bx, route.dropX != null ? route.dropX : route.ax] : [];
+        const x1 = over ? Math.min(...ends) : Math.min(a.x, b.x) + NODE_R;
+        const x2 = over ? Math.max(...ends) : Math.max(a.x, b.x) - NODE_R;
         if (x2 <= x1) return;
         const d = _pointSegDist(pos.x, pos.y, x1, ly, x2, ly);
         if (d < bestD) { bestD = d; best = { type: 'partnership', index: idx, p }; }
@@ -8682,6 +9026,7 @@ canvasContainer.addEventListener('mousedown', (e) => {
     if (!selectedMemberIds.has(m.id) || selectedMemberIds.size < 2) return;
     // Init group move; cancel single-move logic by claiming the drag.
     saveState();
+    syncCustomPositions();
     movingMemberId = null; // stop single-move loop from running
     canvasContainer.classList.add('dragging');
     const origin = {};
@@ -8690,7 +9035,7 @@ canvasContainer.addEventListener('mousedown', (e) => {
         const mem = familyData.members.find(x => x.id === id);
         if (!mem) return;
         const p = lastLayout?.positions?.[id] || { x: mem.customX || 0, y: mem.customY || 0 };
-        origin[id] = { x: p.x, y: p.y, gen: mem.generation };
+        origin[id] = { x: mem.customX != null ? mem.customX : p.x, y: p.y, gen: mem.generation };
     });
     groupMove = { anchorId: m.id, anchorStart: { x: anchor.x, y: anchor.y }, origin };
     // stopImmediatePropagation is required because the existing single-move
@@ -8720,7 +9065,7 @@ canvasContainer.addEventListener('mousemove', (e) => {
         // Preserve relative generation gap; clamp to >= 1
         const newGen = Math.max(1, o.gen + dGen);
         mem.generation = newGen;
-        mem.customY = o.y + snappedDy;
+        mem.customY = o.y + snappedDy - lastLayout.shiftY;
     });
     renderPedigree();
     e.stopImmediatePropagation();
@@ -9033,6 +9378,141 @@ window.runLayoutTests = function() {
         return errors;
     }
 
+    // ===== Test 9: Large pedigrees stay readable =====
+    // Checks the drawn SVG of generated families (10-90 members): symbols never
+    // overlap, connectors of different couples never share a line, no connector
+    // runs through an unrelated symbol, and tree-shaped families never cross.
+    function testLargePedigrees() {
+        const errors = [];
+        const R = 25;
+        function build(seed, maxMembers, inLaws) {
+            clearAllSilent();
+            let state = seed;
+            const rnd = () => (state = (state * 16807) % 2147483647) / 2147483647;
+            const add = (sex, gen) => addMemberDirect('', sex, gen, null, false, false, false, false, [], 'none', null, '');
+            const pair = (a, b) => { familyData.partnerships.push({ partner1: a, partner2: b, consanguinity: false }); return [a, b]; };
+            const child = (c, sex, gen) => {
+                const id = add(sex, gen);
+                familyData.parentChildLinks.push({ parent1: c[0], parent2: c[1], childId: id });
+                return id;
+            };
+            const queue = [{ c: pair(add('male', 1), add('female', 1)), gen: 1 }];
+            while (queue.length && familyData.members.length < maxMembers) {
+                const { c, gen } = queue.shift();
+                const n = 2 + Math.floor(rnd() * 3);
+                for (let i = 0; i < n; i++) {
+                    const sex = rnd() < 0.5 ? 'male' : 'female';
+                    const other = sex === 'male' ? 'female' : 'male';
+                    const id = child(c, sex, gen + 1);
+                    if (gen >= 4 || rnd() > 0.7) continue;
+                    let mate;
+                    if (inLaws && i === n - 1 && gen === 1) {
+                        // The last sibling marries into a family with its own parents and siblings
+                        const p = pair(add('male', 1), add('female', 1));
+                        mate = child(p, other, 2);
+                        child(p, 'male', 2); child(p, 'female', 2);
+                    } else mate = add(other, gen + 1);
+                    queue.push({ c: pair(id, mate), gen: gen + 1 });
+                }
+            }
+        }
+        function check(label) {
+            renderPedigree();
+            const P = lastLayout.positions, M = familyData.members;
+            for (let i = 0; i < M.length; i++) for (let j = i + 1; j < M.length; j++) {
+                const a = P[M[i].id], b = P[M[j].id];
+                if (Math.abs(a.x - b.x) < 60 && Math.abs(a.y - b.y) < 60) errors.push(`${label}: symbols ${M[i].id} and ${M[j].id} overlap`);
+            }
+            const kin = {};
+            familyData.partnerships.forEach(p => { kin[`${p.partner1}-${p.partner2}`] = new Set([p.partner1, p.partner2]); });
+            familyData.parentChildLinks.forEach(l => { kin[`${l.parent1}-${l.parent2}`].add(l.childId); });
+            const lines = [...document.querySelectorAll('#pedigree-svg line[data-rel]')].map(el => {
+                const [x1, y1, x2, y2] = ['x1', 'y1', 'x2', 'y2'].map(k => parseFloat(el.getAttribute(k)));
+                return { rel: el.getAttribute('data-rel'), l: Math.min(x1, x2), r: Math.max(x1, x2), t: Math.min(y1, y2), b: Math.max(y1, y2) };
+            });
+            if (new Set(lines.map(l => l.rel)).size !== familyData.partnerships.length) errors.push(`${label}: some couples have no connector`);
+            lines.forEach((s, i) => {
+                const hit = M.find(m => !kin[s.rel].has(m.id) && s.r > P[m.id].x - R + 2 && s.l < P[m.id].x + R - 2 &&
+                                        s.b > P[m.id].y - R + 2 && s.t < P[m.id].y + R - 2);
+                if (hit) errors.push(`${label}: connector ${s.rel} runs through member ${hit.id}`);
+                for (let j = i + 1; j < lines.length; j++) {
+                    const o = lines[j];
+                    if (o.rel !== s.rel && s.l < o.r + 1 && o.l < s.r + 1 && s.t < o.b + 1 && o.t < s.b + 1)
+                        errors.push(`${label}: connectors ${s.rel} and ${o.rel} touch`);
+                }
+            });
+        }
+        [10, 20, 40, 90].forEach(n => [1, 2, 3].forEach(seed => {
+            build(seed * 97 + n, n, seed === 2);
+            check(`n=${familyData.members.length} seed=${seed}`);
+        }));
+        return errors.slice(0, 8);
+    }
+
+    // ===== Test 10: Clicks and drags land where the user points =====
+    function testPointerPlacement() {
+        const errors = [];
+        const saved = { toolMode, placeMode, undoStack, redoStack, changeHistory };
+        const pos = id => lastLayout.positions[id];
+        const fire = (type, x, y) => {
+            const pt = document.getElementById('pedigree-svg').createSVGPoint();
+            pt.x = x; pt.y = y;
+            const c = pt.matrixTransform(document.getElementById('pedigree-svg').getScreenCTM());
+            canvasContainer.dispatchEvent(new MouseEvent(type, { clientX: c.x, clientY: c.y, bubbles: true, cancelable: true }));
+        };
+        // Two placed parents with five children that have no coordinates
+        const family = (x1, x2) => {
+            clearAllSilent();
+            const add = (sex, gen, x) => addMemberDirect('', sex, gen, null, false, false, false, false, [], 'none', null, '', false, x, x ? 110 + (gen - 1) * 200 : null);
+            add('male', 1, x1); add('female', 1, x2);
+            for (let i = 0; i < 5; i++) {
+                familyData.parentChildLinks.push({ parent1: 1, parent2: 2, childId: add(i % 2 ? 'male' : 'female', 2) });
+            }
+            familyData.partnerships.push({ partner1: 1, partner2: 2, consanguinity: false });
+        };
+        try {
+            undoStack = []; redoStack = []; changeHistory = [];
+            selectedGeneration = null;
+            selectedMemberIds.clear();
+
+            // A new person appears under the cursor, also when the drawing was shifted to fit the left edge
+            family(100, 200);
+            renderPedigree();
+            placeMode = 'male';
+            placeMember({ x: 900, y: 110 });
+            const placed = familyData.members[familyData.members.length - 1].id;
+            if (Math.abs(pos(placed).x - 900) > 5) errors.push(`clicked at x=900, placed at ${pos(placed).x.toFixed(1)}`);
+
+            // Dragging that person: follows the cursor and stays on its row, also with a title
+            familyData.title = 'Test';
+            toolMode = 'move';
+            renderPedigree();
+            const from = { ...pos(placed) };
+            fire('mousedown', from.x, from.y);
+            for (let d = 5; d <= 100; d += 5) {
+                fire('mousemove', from.x + d, from.y);
+                if (Math.abs(pos(placed).y - from.y) > 1) { errors.push(`drag moved the node vertically to ${pos(placed).y} from ${from.y}`); break; }
+            }
+            if (Math.abs(pos(placed).x - from.x - 100) > 5) errors.push(`dragged by 100, node moved by ${(pos(placed).x - from.x).toFixed(1)}`);
+            fire('mouseup', from.x + 100, from.y);
+
+            // Touching a node by 1px leaves the rest of a hand-placed family alone
+            family(600, 1000);
+            renderPedigree();
+            const before = JSON.parse(JSON.stringify(lastLayout.positions));
+            fire('mousedown', pos(1).x, pos(1).y);
+            fire('mousemove', before[1].x + 1, before[1].y);
+            fire('mouseup', before[1].x + 1, before[1].y);
+            const jump = Math.max(...familyData.members.map(m => Math.abs(pos(m.id).x - before[m.id].x)));
+            if (jump > 5) errors.push(`1px drag moved a member by ${jump.toFixed(1)}`);
+        } finally {
+            ({ toolMode, placeMode, undoStack, redoStack, changeHistory } = saved);
+            movingMemberId = null;
+            canvasContainer.classList.remove('dragging');
+        }
+        return errors;
+    }
+
     const tests = [
         { name: 'Single child auto-centering', fn: testSingleChildCentering },
         { name: 'No overlapping nodes (min-gap)', fn: testNoOverlap },
@@ -9042,6 +9522,8 @@ window.runLayoutTests = function() {
         { name: 'Custom positions preserved', fn: testCustomPositionsPreserved },
         { name: 'Status change does not move node', fn: testStatusChangeNoMove },
         { name: 'Layout returns valid structure', fn: testLayoutStructure },
+        { name: 'Large pedigrees stay readable (10-90 members)', fn: testLargePedigrees },
+        { name: 'Clicks and drags land where the user points', fn: testPointerPlacement },
     ];
 
     tests.forEach(test => {

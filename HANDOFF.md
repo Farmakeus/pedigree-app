@@ -10,7 +10,7 @@
 
 **İki ana mod:** 🧬 Nadir Hastalık (Mendel) · 🩸 Kanser Pedigresi (onkogenetik).
 
-**Ana özellikler:** 3 şablon · tıkla-yerleştir semboller · çizgi-çek bağlantı · multi-select + grup taşıma · adaptive fenotip segmentleri · Save/Load JSON · paylaşılabilir link · Export (SVG/PNG/PDF/CSV) · TR/EN · dark tema · undo/redo · klinik validation + olasılık/Bayes motoru (penetrans·recurrence·overlay WIP) · **98 otomatik test**.
+**Ana özellikler:** 3 şablon · tıkla-yerleştir semboller · çizgi-çek bağlantı · multi-select + grup taşıma · adaptive fenotip segmentleri · Save/Load JSON · paylaşılabilir link · Export (SVG/PNG/PDF/CSV) · TR/EN · dark tema · undo/redo · klinik validation + olasılık/Bayes motoru (penetrans·recurrence·overlay WIP) · **100 otomatik test**.
 
 ---
 
@@ -19,7 +19,7 @@
 | Konu | Karar |
 |------|-------|
 | **Stack** | Vanilla HTML/CSS/JS (framework yok) |
-| **Tek dosya** | Tüm kod `index.html` içinde (~9100 satır) |
+| **Tek dosya** | Tüm kod `index.html` içinde (~11.000 satır) |
 | **Bağımlılıklar** | jsPDF (CDN, PDF export). **Harici API çağrısı YOK** — AI yardımcısı kopyala/yapıştır modeliyle çalışır (2026-11-21'de doğrudan Anthropic API/BYOK yolu kaldırıldı) |
 | **Render** | SVG (viewBox + 1:1 mapping) |
 | **Single source of truth** | `familyData = {members[], partnerships[], parentChildLinks[], diseases(Set), nextId, mode, title}` |
@@ -36,6 +36,15 @@
 
 ## 3. Bu Session'da Yapılanlar (commit `f44198a` ÜZERİNE)
 
+### 🧭 Yeni yerleşim motoru (2026-12-29, CANLIDA)
+- **Sorun:** ~20 kişiden sonra aile çizgileri birleşiyor, sembollerin içinden geçiyor, eşler ayrı düşüyordu; semboller 10 kişide bile üst üste binebiliyordu. Eski 98 test bunu görmüyordu.
+- **Çözüm:** `computeLayout` ve `renderPedigree` bağlantı kısmı yeniden yazıldı: `buildFamilyGraph` (temiz graf) → `orderRows` (soldan sağa sıra, kesişme azaltma) → `placeRows` (x koordinatları) → `routeConnectors` (çakışan çizgilere ayrı yükseklik). Sıralama `layoutOrderCache` ile önbelleklenir; `lastLayout.routes` çizgi geometrisini, `shiftX/shiftY` kenar kaydırmasını taşır.
+- **Ölçüm (59 deneme ailesi, önce → sonra):** üst üste sembol 97 → 0, birleşen çizgi 405 → 0, sembolden geçen çizgi 212 → 0, kesişme 2845 → 0, ayrı eş 354 → 4 (yalnız 3. eşler).
+- **Sürükleme/yerleştirme:** tıklanan kişi imlecin altına düşer; başlık varken düğüm aşağı kaymaz; 1 px dokunuş çizimi sıçratmaz (`syncCustomPositions`, `moveOffsetX`).
+- **`customX` artık istek, kesin konum değil:** çizimi bozacaksa esner. Çok çocuklu kardeşler ortalanır, sürükleme yalnız sıralarını değiştirir; çocukları yerinden oynayamayan kurucu da imleci tam izlemez.
+- **+2 test → 100/100:** "Large pedigrees stay readable", "Clicks and drags land where the user points" (ikisi de eski kodda başarısız).
+- **Bilinen sınırlar:** iki veya daha fazla kuşak aralıklı eşlerin çizgisi aradaki sembollerden geçebilir; çok yoğun akraba evliliği ağlarında kesişme kalır; birden çok eşi olan ikizlerin arasına eş girebilir.
+
 ### 🔒 KVKK katmanı + AI kopyala/yapıştır (`5903a34`, CANLIDA) · dark-tema modaller (`50e6724`) · 6 auto-layout bug fix (`e25d4eb`)
 - **Tetikleyen:** genetik uzmanı arkadaş geri bildirimi (isim + varyant birlikte → KVKK özel nitelikli veri) ve OPX (Open Pedigree X) karşılaştırması.
 - **İlk açılış KVKK bildirimi** (`#kvkkModalOverlay`, `openKvkkNotice/ackKvkkNotice`, `KVKK_KEY`): tarayıcı başına 1 kez, turdan ÖNCE; "Anladım" sonrası tur başlar. Aynı metin Yardım'da "Veri Güvenliği ve KVKK" bölümü (aynı `kvkk.*` i18n anahtarları).
@@ -44,9 +53,9 @@
 - **AI:** doğrudan Anthropic API yolu + API anahtarı alanı kaldırıldı. "AI talimatını kopyala" → kullanıcı kendi AI'ına yapıştırır → dönen satırlar `fhCleanPastedLines` ile temizlenip (kod çiti, madde/numara, JSON tırnağı, "...:" giriş satırı) parser'a gider. Pano engelliyse elle-kopyala penceresi.
 - **+7 test → 98/98.** Önizlemede ilk açılış akışı, kopyalama (yedek dahil), yapıştır→kur, isimsiz paylaşım, koyu tema + EN doğrulandı.
 
-> **En güncel canlı commit: `5903a34`** (KVKK + AI kopyala-yapıştır). `8f3b522` = penetrans/fenokopi + recurrence + overlay + 5 review bulgusu + döngüsel-ata DoS hardening (artık canlı geçmişin bir parçası). **98/98 test.**
+> **En güncel canlı sürüm: yeni yerleşim motoru** ("Rewrite pedigree layout…" commit'i, 100/100 test). Ondan önceki: `5903a34` (KVKK + AI kopyala-yapıştır, 98/98 test). `8f3b522` = penetrans/fenokopi + recurrence + overlay + 5 review bulgusu + döngüsel-ata DoS hardening (artık canlı geçmişin bir parçası).
 
-### 🚧 #6 Eksik penetrans + fenokopi + recurrence + canvas overlay (WIP — lokal checkpoint, push'lanmadı)
+### ✅ #6 Eksik penetrans + fenokopi + recurrence + canvas overlay (CANLIDA)
 - **Eksik penetrans `f` + fenokopi `c`** (kontrol çubuğunda %, varsayılan 100/0): `penetrance(g,sex,pattern,f,c)` = risk-altı→`f`, değilse→`c`. "Etkilenmiş" artık **yumuşak kanıt** (genotip pin'i DEĞİL); "taşıyıcı" sabit pin kalır. **Geri uyumluluk:** affected hard-pin yalnızca `fullPen=(f===1&&c===0)` dalında korunur (q=0 köşe durumları için). `priorDistribution`/`fullJointClamped`→`buildDomains`→`pinnedDomain` zincirine `fullPen` threaded.
 - **Recurrence (`analyzeRecurrence`)**: çifte **fantom çocuk** ekle (id=maxId+1000001), tüm gerçek fenotiplere koşulla, fantomu marjinalleştir (makeFactor `id!==phantomId` ile fantoma kanıt uygulamaz). X-bağlıda cinsiyete göre ayrı. Panelde "Sonraki çocuk riski" bölümü (`renderRecurrenceSection`, seçili bireyin eşi varsa).
 - **Canvas overlay**: olasılık modunda her düğüm altında posterior P(taşıyıcı)% (resesif) / P(etkilenmiş)% (dominant). `probOverlay`/`probOverlayMetric` state; ≤30 üye guard'ı; `onProbControlChange` `renderPedigree` çağırır.
@@ -128,7 +137,7 @@ Aksi halde yeni bir özellik/düzeltme isteği kullanıcıdan gelsin. Önceki re
 ## 5. Bilinen Sorunlar / Limitasyonlar
 
 1. **PDF export raster** (vector değil).
-2. **Help/Özet/Import modalları dark temada beyaz kalır** — metin koyu olduğu için OKUNUR ve kendi içinde tutarlı (3 review'da doğrulandı). İstenirse 3 modal birlikte dark yapılabilir (ayrı iş).
+2. ~~Help/Özet/Import modalları dark temada beyaz kalır~~ → `50e6724` ile düzeltildi.
 3. Mobile/tablet optimize değil.
 4. ~~**AI özelliği gizlilik**~~ → ÇÖZÜLDÜ: uygulama hiçbir veri göndermez; kullanıcı talimatı kendi AI aracına yapıştırır (talimat "isim yazma" kuralı içerir).
 5. **AI halüsinasyon riski**: AI çıktısı düzenlenebilir textarea'da gösterilir (klinisyen onayı zorunlu adım), doğrudan pedigree'ye dönüşmez. Sistem prompt "faithful, do not invent" diyor.
@@ -221,7 +230,7 @@ try{new Function(m[1]);console.log('JS syntax OK');}catch(e){console.log('ERR:',
 "
 ```
 Preview: `mcp__Claude_Preview__preview_start` "Pedigree App" → http://localhost:5175/
-Console'da: `runAllTests().allPassed` → `true` olmalı (98 test).
+Console'da: `runAllTests().allPassed` → `true` olmalı (100 test).
 
 **Önemli notlar:**
 - Kullanıcı **Türkçe** konuşur. UI TR/EN tam çeviri.
@@ -232,4 +241,4 @@ Console'da: `runAllTests().allPassed` → `true` olmalı (98 test).
 - **git push iki tuzak:** (1) sandbox'ta DNS'e takılabilir → `dangerouslyDisableSandbox: true` ile çalıştır (bazen 15s arayla birkaç retry). (2) **Push YETKİSİ:** `gh` iki hesapla girişli olabilir (`ozanvural-md` aktif + `Farmakeus`); repo **Farmakeus**'a ait, `ozanvural-md` aktifken push **403** verir. Çözüm: `gh auth switch --user Farmakeus` → `git push origin main` → `gh auth switch --user ozanvural-md` (eski aktif hesabı geri koy). Pages build'i `gh api repos/Farmakeus/pedigree-app/pages/builds/latest` ile izle.
 - Her commit `Co-Authored-By` satırıyla imzalanır — **mevcut model imzanı kullan** (bu oturum: Claude Opus 4.8).
 - Değişiklik sonrası `runAllTests()` + JS syntax kontrolü; commit öncesi.
-- Demo bağlamı: 8-15 üyeli pedigriler; 50+ test edilmedi.
+- Demo bağlamı: 8-15 üyeli pedigriler; 120 kişiye kadar yerleşim ölçüldü.
